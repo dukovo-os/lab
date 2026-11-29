@@ -36,7 +36,7 @@ use std::net::{TcpStream, ToSocketAddrs as _};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -58,6 +58,15 @@ pub const DEFAULT_VNC_PORT: u16 = 5901;
 
 /// How long reading a BMC's certificate may take.
 const PIN_TIME: Duration = Duration::from_secs(20);
+
+/// How long a BMC that answers 503 is asked again before that answer is
+/// the call's. A 503 is a request the BMC has not taken: an iDRAC answers
+/// so while its data sources are unavailable, as for a while after the
+/// system starts.
+const BUSY_TIME: Duration = Duration::from_secs(120);
+
+/// How long a busy BMC is given between asks.
+const BUSY_AGAIN: Duration = Duration::from_secs(2);
 
 /// The only address plain HTTP is allowed for.
 const LOOPBACK: &str = "127.0.0.1";
@@ -173,6 +182,8 @@ pub struct Redfish {
     pin: Option<String>,
     /// The `curl` program; the tests put a stand-in here.
     curl: PathBuf,
+    /// How long a 503 is asked again ([`BUSY_TIME`]).
+    busy_time: Duration,
     found: Mutex<Found>,
 }
 
@@ -273,6 +284,7 @@ impl Redfish {
             password: password.to_string(),
             pin: pin.map(str::to_string),
             curl: "curl".into(),
+            busy_time: BUSY_TIME,
             found: Mutex::new(Found::default()),
         })
     }
@@ -301,14 +313,21 @@ impl Redfish {
     }
 
     /// Makes one call and gives the answer's body, parsed; an empty body
-    /// is null.
+    /// is null. A busy BMC's 503 is asked again for [`BUSY_TIME`].
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
         if !path.starts_with("/redfish/") {
             return Err(format!("the BMC named {path}, which is not a Redfish path"));
         }
         let body = body.map(Value::to_string);
         let config = self.config(method, path, body.as_deref())?;
-        let (text, status) = self.run_curl(&config)?;
+        let busy_until = Instant::now() + self.busy_time;
+        let (text, status) = loop {
+            let (text, status) = self.run_curl(&config)?;
+            if status != 503 || Instant::now() >= busy_until {
+                break (text, status);
+            }
+            std::thread::sleep(BUSY_AGAIN);
+        };
         let answer: Result<Value, _> =
             if text.trim().is_empty() { Ok(Value::Null) } else { serde_json::from_str(&text) };
         if (200..300).contains(&status) {
@@ -320,10 +339,11 @@ impl Redfish {
             });
         }
         let why = answer.ok().and_then(|answer| error_message(&answer)).unwrap_or_default();
-        let hint = if status == 401 {
-            ": check the BMC's user and password (redfish.user, redfish.password_file)"
-        } else {
-            ""
+        let hint = match status {
+            401 => ": check the BMC's user and password (redfish.user, redfish.password_file)"
+                .to_string(),
+            503 => format!("; it was asked again for {} s", self.busy_time.as_secs()),
+            _ => String::new(),
         };
         let why = if why.is_empty() { String::new() } else { format!(": {why}") };
         Err(hide(
@@ -732,6 +752,14 @@ pub mod fake {
         pub oem: String,
         /// How many `ForceOff`s the BMC takes and does nothing with.
         pub ignored_force_offs: u32,
+        /// How many reads after a `ForceOff` still say `On`. Meanwhile the
+        /// BMC answers another `ForceOff` with 500, as an iDRAC does while
+        /// it turns the system off.
+        pub slow_off_reads: u32,
+        /// The reads left before a slow `ForceOff` turns the system off.
+        turning_off: Option<u32>,
+        /// How many calls the BMC answers with 503 before it serves them.
+        pub busy_answers: u32,
         /// The reset types the system lists; none lists none.
         pub reset_types: Option<Vec<String>>,
         pub boot_targets: Vec<String>,
@@ -784,6 +812,9 @@ pub mod fake {
                 manufacturer: "Dell Inc.".into(),
                 oem: "Dell".into(),
                 ignored_force_offs: 0,
+                slow_off_reads: 0,
+                turning_off: None,
+                busy_answers: 0,
                 reset_types: Some(
                     ["On", "ForceOff", "GracefulShutdown", "ForceRestart"]
                         .map(String::from)
@@ -842,11 +873,16 @@ pub mod fake {
         let _ = stream.set_nonblocking(false);
         let Ok(request) = http::read_request(stream) else { return };
         let expected = format!("Basic {}", base64(format!("{USER}:{PASSWORD}").as_bytes()));
+        let mut state = state.lock().unwrap();
         let response = if request.header("authorization") != Some(expected.as_str()) {
             error(401, "Unable to authenticate the user.")
+        } else if state.busy_answers > 0 {
+            state.busy_answers -= 1;
+            error(503, "The data sources are unavailable. Retry the operation.")
         } else {
-            route(&request, &mut state.lock().unwrap())
+            route(&request, &mut state)
         };
+        drop(state);
         http::write_response(stream, &response);
     }
 
@@ -948,6 +984,14 @@ pub mod fake {
     }
 
     fn system(state: &mut State, reset: &str) -> Value {
+        match state.turning_off {
+            Some(0) => {
+                state.power = "Off".into();
+                state.turning_off = None;
+            }
+            Some(left) => state.turning_off = Some(left - 1),
+            None => {}
+        }
         let power = if state.powering_on_reads > 0 && state.power == "On" {
             state.powering_on_reads -= 1;
             "PoweringOn".to_string()
@@ -980,7 +1024,16 @@ pub mod fake {
                     on_boot(network);
                 }
             }
+            "ForceOff" if state.turning_off.is_some() => {
+                return error(
+                    500,
+                    "Unable to complete the operation because of an internal error.",
+                );
+            }
             "ForceOff" if state.ignored_force_offs > 0 => state.ignored_force_offs -= 1,
+            "ForceOff" if state.slow_off_reads > 0 => {
+                state.turning_off = Some(state.slow_off_reads);
+            }
             "ForceOff" | "GracefulShutdown" => state.power = "Off".into(),
             _ => return error(400, "The reset type is not supported."),
         }
@@ -1192,6 +1245,23 @@ mod tests {
         // A path that is not the BMC's own is never followed.
         let err = client(&bmc).get("http://evil/redfish/v1").unwrap_err();
         assert!(err.contains("not a Redfish path"), "{err}");
+    }
+
+    #[test]
+    fn a_busy_bmc_is_asked_again_until_it_serves_or_the_wait_ends() {
+        let bmc = FakeBmc::start();
+        bmc.state.lock().unwrap().busy_answers = 1;
+        let started = Instant::now();
+        assert!(!client(&bmc).power_state().unwrap());
+        assert!(started.elapsed() >= BUSY_AGAIN, "{:?}", started.elapsed());
+        assert_eq!(bmc.state.lock().unwrap().busy_answers, 0);
+        let mut impatient = client(&bmc);
+        impatient.busy_time = Duration::ZERO;
+        bmc.state.lock().unwrap().busy_answers = 1;
+        let err = impatient.power_state().unwrap_err();
+        assert!(err.contains("answered 503 to GET /redfish/v1/Systems"), "{err}");
+        assert!(err.contains("data sources are unavailable"), "{err}");
+        assert!(err.contains("asked again for 0 s"), "{err}");
     }
 
     #[test]
