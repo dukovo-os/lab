@@ -225,8 +225,8 @@ impl RedfishDriver {
             return Ok(());
         }
         let deadline = Instant::now() + OFF_TIME;
+        self.change(ResetKind::ForceOff)?;
         loop {
-            self.change(ResetKind::ForceOff)?;
             match self.wait_off((Instant::now() + HARD_OFF_AGAIN).min(deadline)) {
                 Ok(()) => return Ok(()),
                 Err(err) if Instant::now() >= deadline || self.setup.stop.requested() => {
@@ -234,6 +234,10 @@ impl RedfishDriver {
                 }
                 Err(_) => self.note("power: the machine is still on; asking again"),
             }
+            // An iDRAC that is turning the machine off answers another
+            // ForceOff with 500, so a refusal of this one is noted and
+            // the wait goes on to the deadline.
+            let _ = self.change(ResetKind::ForceOff);
         }
     }
 
@@ -1119,6 +1123,22 @@ mod tests {
         let offs = bench.fake.calls().iter().filter(|call| *call == "POST Reset ForceOff").count();
         assert_eq!(offs, 2);
         assert!(log(&bench).contains("power: the machine is still on; asking again"));
+    }
+
+    #[test]
+    fn a_hard_off_the_bmc_refuses_while_the_machine_turns_off_is_waited_out() {
+        let mut bench = bench("redfish-slow-off", false);
+        let soon = Instant::now() + Duration::from_secs(20);
+        bench.driver.power(PowerAction::On, soon).unwrap();
+        // Still on when the driver asks again, HARD_OFF_AGAIN after the
+        // first ForceOff: the power is read every half second.
+        bench.fake.state.lock().unwrap().slow_off_reads = 16;
+        bench.driver.power(PowerAction::Cut, soon).unwrap();
+        assert!(!bench.driver.is_on());
+        let offs = bench.fake.calls().iter().filter(|call| *call == "POST Reset ForceOff").count();
+        assert_eq!(offs, 2);
+        assert!(log(&bench).contains("power: the BMC at"), "{}", log(&bench));
+        assert!(log(&bench).contains("answered 500"), "{}", log(&bench));
     }
 
     #[test]
