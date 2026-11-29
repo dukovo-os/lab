@@ -31,9 +31,11 @@
 //! - **SSH** and the lab PC's side of a test reach the machine on the lab
 //!   network, where it has an address of its own.
 //! - **The screen** is a picture of the machine's video output, taken by
-//!   an HDMI capture stick on the lab PC (`capture`, see capture.rs). Its
-//!   pixels stray a little from those the machine drew, which the text
-//!   reader allows for ([`Driver::screen_noise`]).
+//!   an HDMI capture stick on the lab PC (`capture`, see capture.rs). The
+//!   stick streams from before the plug is first switched on, as it shows
+//!   the machine a monitor only while it streams. Its pixels stray a
+//!   little from those the machine drew, which the text reader allows for
+//!   ([`Driver::screen_noise`]).
 //! - **The keyboard and mouse** are a CH9329 cable (`hid`, see
 //!   ch9329.rs): the lab PC writes reports to its serial end, and the
 //!   machine sees a USB keyboard and an absolute mouse at the other.
@@ -98,6 +100,9 @@ const KEY_GAP: Duration = Duration::from_millis(30);
 
 /// How long a mouse button is held, as long as a person holds one.
 const CLICK_HOLD: Duration = Duration::from_millis(100);
+
+/// The capture stream's log, in the machine's work folder.
+const CAPTURE_LOG: &str = "capture.log";
 
 /// What the screen says when the machine file names no capture stick.
 const NO_SCREEN: &str = "the machine file names no capture stick (plug.capture), so the plug \
@@ -199,7 +204,7 @@ impl PlugDriver {
                     size.0,
                     size.1
                 ));
-                Some(Capture::new(device, size, setup.work.join("capture.yuyv")))
+                Some(Capture::new(device, size, setup.work.join(CAPTURE_LOG)))
             }
             None => None,
         };
@@ -265,6 +270,19 @@ impl PlugDriver {
                 rest.as_secs_f64()
             ));
             std::thread::sleep(rest);
+        }
+        // The stick shows the machine a monitor only while it streams, and
+        // the firmware looks for one as it starts.
+        if on && let Some(capture) = &self.capture {
+            match capture.hold() {
+                Ok(true) => self.note(&format!(
+                    "screen: the capture stick streams from now on, so the machine sees a \
+                     monitor ({} in the work folder says what v4l2-ctl does)",
+                    CAPTURE_LOG
+                )),
+                Ok(false) => {}
+                Err(err) => self.note(&format!("screen: {err}")),
+            }
         }
         let word = |on: bool| if on { "on" } else { "off" };
         match self.plug.set(on) {
@@ -557,9 +575,11 @@ pub fn check(settings: &PlugSettings, key: Option<&Path>) -> Vec<Check> {
 /// whether anything is lit in it.
 fn check_capture(device: &Path, size: &str, on: bool) -> Result<String, (Verdict, String)> {
     let (width, height) = capture::parse_size(size).map_err(problem)?;
-    let scratch =
-        std::env::temp_dir().join(format!("dukovo-lab-check-{}.yuyv", std::process::id()));
-    let picture = match Capture::new(device, (width, height), scratch).frame() {
+    let log =
+        std::env::temp_dir().join(format!("dukovo-lab-check-{}-capture.log", std::process::id()));
+    let picture = Capture::new(device, (width, height), log.clone()).frame();
+    let _ = fs::remove_file(&log);
+    let picture = match picture {
         Ok(picture) => picture,
         Err(err) if !on => {
             return Err((
@@ -578,8 +598,9 @@ fn check_capture(device: &Path, size: &str, on: bool) -> Result<String, (Verdict
         ));
     }
     let why = if on {
-        "the machine is on: is the HDMI cable in the board's own video port, with no graphics \
-         card fitted?"
+        "the machine is on: was it started by a lab run, which streams from the stick from before \
+         the power on (the stick shows the machine a monitor only while it streams), and is the \
+         HDMI cable in the board's own video port, with no graphics card fitted?"
     } else {
         "the machine is off"
     };
@@ -1290,16 +1311,13 @@ mod tests {
         assert!(bench.driver.twin_ends_boot());
     }
 
-    /// A capture stick bench whose stand-in `v4l2-ctl` copies
-    /// `prepared.yuyv`, which holds a grey picture of 4x2 pixels.
+    /// A capture stick bench whose stand-in `v4l2-ctl` streams a grey
+    /// picture of 4x2 pixels.
     fn capture_bench(label: &str) -> Bench {
         let cables = Cables { capture: true, ..Cables::default() };
         let mut bench = bench_with(label, false, cables);
-        let program =
-            capture::tests::stand_in(&bench.dir, &capture::tests::copying(bench.dir.path()));
+        let program = capture::tests::grey_stick(&bench.dir);
         bench.driver.capture.as_mut().unwrap().program = program;
-        // Y 126 is grey 128 in full range.
-        fs::write(bench.dir.path().join("prepared.yuyv"), [126, 128, 126, 128].repeat(4)).unwrap();
         bench
     }
 
@@ -1310,6 +1328,10 @@ mod tests {
         let err = bench.driver.screen_dump(&dump).unwrap_err();
         assert!(err.contains("the machine is off"), "{err}");
         bench.driver.power(PowerAction::On, soon()).unwrap();
+        // The stick streams from the power on.
+        assert!(wait_for(&bench.dir.path().join("pid"), ""));
+        let log = fs::read_to_string(bench.dir.path().join("logs/plug.log")).unwrap();
+        assert!(log.contains("screen: the capture stick streams from now on"), "{log}");
         bench.driver.screen_dump(&dump).unwrap();
         let image = screen::Image::parse_ppm(&fs::read(&dump).unwrap()).unwrap();
         assert_eq!((image.width, image.height), (4, 2));

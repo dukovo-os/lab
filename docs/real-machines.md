@@ -530,6 +530,17 @@ sudo usermod -aG video,dialout "$USER"
 
 Log in again afterwards, so the groups take effect.
 
+An MS2130 stick shows the machine a monitor only while a program streams
+from it, so the lab streams from the stick from before it switches the
+plug on until the run ends: a machine whose firmware finds no monitor as
+it starts draws nothing on that port. The stick sends black frames for its
+first second or two, and the lab passes over the first 3 seconds of a
+stream. It asks for 10 frames a second, so that two sticks fit on one USB
+3 hub; while the run lasts, what the stream's `v4l2-ctl` says is in
+`work/<run>/<machine>/capture.log` in the store. A machine started some
+other way, with no stream open, has a black screen until a run starts it
+again.
+
 USB devices are renumbered when cables move, and cheap cables of one model
 share one `/dev/.../by-id/` name. Find each device's `by-path` name, which
 follows the USB port it is plugged into, and put those in the machine file:
