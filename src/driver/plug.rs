@@ -31,9 +31,11 @@
 //! - **SSH** and the lab PC's side of a test reach the machine on the lab
 //!   network, where it has an address of its own.
 //! - **The screen** is a picture of the machine's video output, taken by
-//!   an HDMI capture stick on the lab PC (`capture`, see capture.rs). Its
-//!   pixels stray a little from those the machine drew, which the text
-//!   reader allows for ([`Driver::screen_noise`]).
+//!   an HDMI capture stick on the lab PC (`capture`, see capture.rs). The
+//!   stick streams from before the plug is first switched on, as it shows
+//!   the machine a monitor only while it streams. Its pixels stray a
+//!   little from those the machine drew, which the text reader allows for
+//!   ([`Driver::screen_noise`]).
 //! - **The keyboard and mouse** are a CH9329 cable (`hid`, see
 //!   ch9329.rs): the lab PC writes reports to its serial end, and the
 //!   machine sees a USB keyboard and an absolute mouse at the other.
@@ -98,6 +100,9 @@ const KEY_GAP: Duration = Duration::from_millis(30);
 
 /// How long a mouse button is held, as long as a person holds one.
 const CLICK_HOLD: Duration = Duration::from_millis(100);
+
+/// The capture stream's log, in the machine's work folder.
+const CAPTURE_LOG: &str = "capture.log";
 
 /// What the screen says when the machine file names no capture stick.
 const NO_SCREEN: &str = "the machine file names no capture stick (plug.capture), so the plug \
@@ -199,7 +204,7 @@ impl PlugDriver {
                     size.0,
                     size.1
                 ));
-                Some(Capture::new(device, size, setup.work.join("capture.log")))
+                Some(Capture::new(device, size, setup.work.join(CAPTURE_LOG)))
             }
             None => None,
         };
@@ -268,11 +273,16 @@ impl PlugDriver {
         }
         // The stick shows the machine a monitor only while it streams, and
         // the firmware looks for one as it starts.
-        if on
-            && let Some(capture) = &self.capture
-            && let Err(err) = capture.hold()
-        {
-            self.note(&format!("screen: {err}"));
+        if on && let Some(capture) = &self.capture {
+            match capture.hold() {
+                Ok(true) => self.note(&format!(
+                    "screen: the capture stick streams from now on, so the machine sees a \
+                     monitor ({} in the work folder says what v4l2-ctl does)",
+                    CAPTURE_LOG
+                )),
+                Ok(false) => {}
+                Err(err) => self.note(&format!("screen: {err}")),
+            }
         }
         let word = |on: bool| if on { "on" } else { "off" };
         match self.plug.set(on) {
@@ -1320,6 +1330,8 @@ mod tests {
         bench.driver.power(PowerAction::On, soon()).unwrap();
         // The stick streams from the power on.
         assert!(wait_for(&bench.dir.path().join("pid"), ""));
+        let log = fs::read_to_string(bench.dir.path().join("logs/plug.log")).unwrap();
+        assert!(log.contains("screen: the capture stick streams from now on"), "{log}");
         bench.driver.screen_dump(&dump).unwrap();
         let image = screen::Image::parse_ppm(&fs::read(&dump).unwrap()).unwrap();
         assert_eq!((image.width, image.height), (4, 2));

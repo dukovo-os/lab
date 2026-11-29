@@ -127,18 +127,19 @@ impl Capture {
     }
 
     /// Starts the stream if it is not running, so that the machine sees a
-    /// monitor from now on. A failed try is made once more after a pause.
+    /// monitor from now on, and says whether it started one. A failed try
+    /// is made once more after a pause.
     ///
     /// # Errors
     ///
     /// The second try's error: `v4l2-ctl` missing or failing, or a stick
     /// that does not offer the size in YUYV.
-    pub fn hold(&self) -> Result<(), String> {
-        self.latest().or_else(|_| {
+    pub fn hold(&self) -> Result<bool, String> {
+        let (_, started) = self.latest().or_else(|_| {
             sleep(RETRY_PAUSE);
             self.latest()
         })?;
-        Ok(())
+        Ok(started)
     }
 
     /// The screen now: the first frame that comes after the call, once the
@@ -160,7 +161,7 @@ impl Capture {
 
     fn try_frame(&self) -> Result<Image, String> {
         let asked = Instant::now();
-        let latest = self.latest()?;
+        let (latest, _) = self.latest()?;
         // A stream that has just started gives its first frame after the
         // warm-up.
         let deadline = asked + WARM_UP + TRY_TIME;
@@ -195,14 +196,14 @@ impl Capture {
     }
 
     /// The running stream's frames, starting the stream first if none
-    /// runs or the last one ended.
-    fn latest(&self) -> Result<Arc<Mutex<Latest>>, String> {
+    /// runs or the last one ended, and whether it started one.
+    fn latest(&self) -> Result<(Arc<Mutex<Latest>>, bool), String> {
         let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(running) = stream.as_ref() {
             let ended =
                 running.latest.lock().unwrap_or_else(PoisonError::into_inner).ended.is_some();
             if !ended {
-                return Ok(Arc::clone(&running.latest));
+                return Ok((Arc::clone(&running.latest), false));
             }
         }
         *stream = None;
@@ -210,7 +211,7 @@ impl Capture {
         let started = self.start_stream()?;
         let latest = Arc::clone(&started.latest);
         *stream = Some(started);
-        Ok(latest)
+        Ok((latest, true))
     }
 
     /// Ends the stream, so the next picture starts one afresh.
@@ -597,8 +598,9 @@ pub(crate) mod tests {
     fn one_stream_serves_every_picture_from_the_hold_on() {
         let (dir, capture) = stick(sending);
         grey(&dir);
-        capture.hold().unwrap();
+        assert!(capture.hold().unwrap());
         assert!(wait_for_file(&dir.path().join("pid")), "the stream did not start");
+        assert!(!capture.hold().unwrap());
         capture.frame().unwrap();
         capture.frame().unwrap();
         assert_eq!(calls(&dir).len(), 2, "{:?}", calls(&dir));
