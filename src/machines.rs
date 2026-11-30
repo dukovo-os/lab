@@ -174,6 +174,27 @@ pub enum Who {
     None,
 }
 
+/// What a machine is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// A machine tests run on.
+    #[default]
+    Test,
+    /// A machine that runs the release the beta channel serves, enrolled
+    /// on that channel. A test would wipe its enrollment, so only `ob lab
+    /// canary` runs on it, with the one test that starts it.
+    Canary,
+}
+
+impl Role {
+    // serde hands skip_serializing_if a reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_test(&self) -> bool {
+        *self == Role::Test
+    }
+}
+
 /// Which machine driver runs a machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -604,6 +625,9 @@ pub struct Machine {
     /// Text on the serial console that says the machine has booted.
     pub ready: String,
     pub controls: BTreeMap<Control, Who>,
+    /// Whether tests run on the machine or only `ob lab canary` does.
+    #[serde(skip_serializing_if = "Role::is_test")]
+    pub role: Role,
     /// The pool the machine belongs to: machines of one pool have the
     /// same hardware and controls, and a run on the pool shares its tests
     /// among them.
@@ -642,6 +666,7 @@ impl Machine {
             driver: DriverKind::Qemu,
             ready: DEFAULT_READY.into(),
             controls: driver_controls(&DriverKind::Qemu, None),
+            role: Role::Test,
             pool: None,
             spare: false,
             qemu: Some(QemuSettings::default()),
@@ -753,6 +778,8 @@ struct MachineFile {
     ready: Option<String>,
     #[serde(default)]
     controls: BTreeMap<Control, Who>,
+    #[serde(default)]
+    role: Role,
     pool: Option<String>,
     #[serde(default)]
     spare: bool,
@@ -833,6 +860,12 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
     let file: MachineFile = toml::from_str(&text).map_err(|err| bad(err.to_string()))?;
     if file.about.trim().is_empty() || file.about.contains('\n') {
         return Err(bad("about must be one line saying what the machine is".into()));
+    }
+    if file.role == Role::Canary && file.pool.is_some() {
+        return Err(bad("a canary is in no pool: remove pool from this file".into()));
+    }
+    if file.role == Role::Canary && file.spare {
+        return Err(bad("a canary is no spare: remove spare from this file".into()));
     }
     if let Some(pool) = &file.pool
         && !is_plain_name(pool)
@@ -962,6 +995,7 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
         driver: file.driver,
         ready: file.ready.unwrap_or_else(|| DEFAULT_READY.into()),
         controls,
+        role: file.role,
         pool: file.pool,
         spare: file.spare,
         qemu,
@@ -1168,17 +1202,44 @@ pub fn is_plain_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Picks machines by name from a comma-separated list.
+/// Picks machines by name from a comma-separated list. A canary is
+/// refused.
 pub fn select<'a>(machines: &'a [Machine], names: &str) -> Result<Vec<&'a Machine>, Error> {
     let mut picked: Vec<&Machine> = Vec::new();
     for name in names.split(',').map(str::trim) {
-        let machine = find(machines, name, false)?;
+        let machine = find_test_machine(machines, name, false)?;
         if picked.iter().any(|already| already.name == machine.name) {
             return Err(Error::Usage(format!("machine \"{name}\" is picked twice")));
         }
         picked.push(machine);
     }
     Ok(picked)
+}
+
+/// The machines tests run on: all but the canaries.
+pub fn test_machines(machines: &[Machine]) -> Vec<&Machine> {
+    machines.iter().filter(|machine| machine.role == Role::Test).collect()
+}
+
+/// The machine a test may run on: `find`, but not a canary.
+fn find_test_machine<'a>(
+    machines: &'a [Machine],
+    name: &str,
+    pools_too: bool,
+) -> Result<&'a Machine, Error> {
+    let machine = find(machines, name, pools_too)?;
+    if machine.role == Role::Canary {
+        return Err(canary_refusal(&machine.name));
+    }
+    Ok(machine)
+}
+
+/// Why a run or a schedule may not use canary `name`.
+fn canary_refusal(name: &str) -> Error {
+    Error::Usage(format!(
+        "{name} is a canary: only `ob lab canary {name}` writes it, and a test would wipe its \
+         enrollment"
+    ))
 }
 
 fn find<'a>(machines: &'a [Machine], name: &str, pools_too: bool) -> Result<&'a Machine, Error> {
@@ -1211,6 +1272,26 @@ pub const POOL_PREFIX: &str = "pool:";
 /// Whether `name` is a machine's name or a pool as `--machine` writes it.
 pub fn is_machine_ref(name: &str) -> bool {
     is_plain_name(name.strip_prefix(POOL_PREFIX).unwrap_or(name))
+}
+
+/// The test `ob lab canary` runs on a canary: the only one a canary takes.
+pub const CANARY_TEST: &str = "updates/canary-start";
+
+/// Picks the canary a `--canary` run names. The run may have no other
+/// test than [`CANARY_TEST`], and `name` must be a canary.
+pub fn pick_canary<'a>(
+    machines: &'a [Machine],
+    name: &str,
+    test_ids: &[&str],
+) -> Result<Pick<'a>, Error> {
+    let machine = find(machines, name, false)?;
+    if machine.role != Role::Canary {
+        return Err(Error::Usage(format!("{name} is not a canary")));
+    }
+    if test_ids != [CANARY_TEST] {
+        return Err(canary_refusal(name));
+    }
+    Ok(Pick { direct: vec![machine], pools: Vec::new() })
 }
 
 /// A pool a run shares its tests out among.
@@ -1254,7 +1335,7 @@ pub fn pick<'a>(machines: &'a [Machine], names: &str) -> Result<Pick<'a>, Error>
     let mut picked = Pick::default();
     for name in names.split(',').map(str::trim) {
         let Some(pool) = name.strip_prefix(POOL_PREFIX) else {
-            let machine = find(machines, name, true)?;
+            let machine = find_test_machine(machines, name, true)?;
             if picked.direct.iter().any(|already| already.name == machine.name) {
                 return Err(Error::Usage(format!("machine \"{name}\" is picked twice")));
             }
@@ -1989,6 +2070,108 @@ mod tests {
         assert!(
             !is_machine_ref("pool:") && !is_machine_ref("pool:Boxes") && !is_machine_ref("a:b")
         );
+    }
+
+    /// A QEMU machine file with the role line `role`.
+    fn with_role(role: &str, extra: &str) -> String {
+        format!("about = \"x\"\ndriver = \"qemu\"\nrole = \"{role}\"\n{extra}")
+    }
+
+    #[test]
+    fn a_machine_file_names_its_role_and_a_test_machine_is_the_default() {
+        let dir = TempDir::new("machines-role");
+        dir.write("bird.toml", &with_role("canary", ""));
+        dir.write("box.toml", &with_role("test", ""));
+        dir.write("plain.toml", "about = \"x\"\ndriver = \"qemu\"\n");
+        let machines = load(dir.path()).unwrap();
+        let role = |name: &str| machines.iter().find(|machine| machine.name == name).unwrap().role;
+        assert_eq!(role("bird"), Role::Canary);
+        assert_eq!(role("box"), Role::Test);
+        assert_eq!(role("plain"), Role::Test);
+        assert_eq!(role("qemu"), Role::Test);
+        let json = serde_json::to_value(&machines).unwrap();
+        assert_eq!(json[0]["role"], "canary");
+        assert!(json[1].get("role").is_none());
+    }
+
+    #[test]
+    fn a_role_that_is_neither_test_nor_canary_is_an_error_naming_the_file_and_both() {
+        let dir = TempDir::new("machines-role-bad");
+        dir.write("bird.toml", &with_role("boss", ""));
+        let Err(Error::Usage(message)) = load(dir.path()) else {
+            panic!("an unknown role should not load");
+        };
+        assert!(message.contains("bird.toml"), "{message}");
+        assert!(message.contains("`test` or `canary`"), "{message}");
+    }
+
+    #[test]
+    fn a_canary_in_a_pool_or_as_a_spare_fails_to_load() {
+        for (extra, complaint) in [
+            ("pool = \"boxes\"\n", "a canary is in no pool: remove pool from this file"),
+            (
+                "pool = \"boxes\"\nspare = true\n",
+                "a canary is in no pool: remove pool from this file",
+            ),
+            ("spare = true\n", "a canary is no spare: remove spare from this file"),
+        ] {
+            let dir = TempDir::new("machines-canary-pool");
+            dir.write("bird.toml", &with_role("canary", extra));
+            let Err(Error::Usage(message)) = load(dir.path()) else {
+                panic!("{extra} should not load");
+            };
+            assert!(message.contains("bird.toml") && message.contains(complaint), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_canary_named_to_run_tests_on_is_refused_in_one_line() {
+        let dir = TempDir::new("machines-canary-pick");
+        dir.write("bird.toml", &with_role("canary", ""));
+        let machines = load(dir.path()).unwrap();
+        let refusal = "bird is a canary: only `ob lab canary bird` writes it, and a test would \
+                       wipe its enrollment";
+        for names in ["bird", "qemu,bird"] {
+            let Err(Error::Usage(message)) = pick(&machines, names) else {
+                panic!("{names} should be refused");
+            };
+            assert_eq!(message, refusal);
+        }
+        let Err(Error::Usage(message)) = select(&machines, "bird") else {
+            panic!("a canary should not be selected");
+        };
+        assert_eq!(message, refusal);
+        let Err(Error::Usage(message)) = pick_canary(&machines, "bird", &["boot/a"]) else {
+            panic!("a canary run of another test should be refused");
+        };
+        assert_eq!(message, refusal);
+        let Err(Error::Usage(message)) = pick_canary(&machines, "bird", &[CANARY_TEST, "boot/a"])
+        else {
+            panic!("a canary run of two tests should be refused");
+        };
+        assert_eq!(message, refusal);
+    }
+
+    #[test]
+    fn a_canary_run_of_the_start_test_picks_the_canary_alone() {
+        let dir = TempDir::new("machines-canary-run");
+        dir.write("bird.toml", &with_role("canary", ""));
+        let machines = load(dir.path()).unwrap();
+        let picked = pick_canary(&machines, "bird", &[CANARY_TEST]).unwrap();
+        assert_eq!(picked.direct.len(), 1);
+        assert_eq!(picked.direct[0].name, "bird");
+        assert!(picked.pools.is_empty());
+    }
+
+    #[test]
+    fn a_canary_run_on_a_machine_that_is_not_a_canary_is_refused() {
+        let dir = TempDir::new("machines-canary-not");
+        dir.write("bird.toml", &with_role("canary", ""));
+        let machines = load(dir.path()).unwrap();
+        let Err(Error::Usage(message)) = pick_canary(&machines, "qemu", &[CANARY_TEST]) else {
+            panic!("--canary on a test machine should be refused");
+        };
+        assert_eq!(message, "qemu is not a canary");
     }
 
     #[test]

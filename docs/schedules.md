@@ -32,6 +32,8 @@ In a Dukovo checkout, `./ob lab schedule ...` does the same.
 1. **Waits for its machines.** If a run is going on one of them, or on
    a machine of a pool it names (a spare is not waited for, as the run
    does not use it), it waits, for up to 12 hours, then starts.
+   A schedule cannot name a canary (`role = "canary"`): saving or
+   starting one that does is refused, naming the machine.
 2. **Brings the lab's own Dukovo checkout up to main.** This is a
    checkout of its own, `dukovo` in the store
    (`~/.local/share/dukovo-lab/dukovo`), cloned on the first start. It is

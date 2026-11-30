@@ -217,10 +217,11 @@ impl Seen<'_> {
     }
 }
 
-/// The columns machines make: those in no pool, then each pool.
+/// The columns machines make: those in no pool, then each pool. A canary
+/// makes none, as no run uses it.
 fn columns(machines: &[Machine]) -> Vec<Column> {
-    let mut columns: Vec<Column> = machines
-        .iter()
+    let mut columns: Vec<Column> = crate::machines::test_machines(machines)
+        .into_iter()
         .filter(|machine| machine.pool.is_none())
         .map(|machine| Column {
             name: machine.name.clone(),
@@ -254,7 +255,7 @@ fn columns(machines: &[Machine]) -> Vec<Column> {
 /// by label.
 fn column_names(machines: &[Machine]) -> HashMap<String, String> {
     let mut names = HashMap::new();
-    for machine in machines {
+    for machine in crate::machines::test_machines(machines) {
         let column = match &machine.pool {
             Some(pool) => format!("{POOL_PREFIX}{pool}"),
             None => machine.name.clone(),

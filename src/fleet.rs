@@ -194,7 +194,8 @@ fn doing(store: &Path, machine: &str, typical: &HashMap<(String, String), u64>) 
     })
 }
 
-/// The fleet: every machine in `machines`.
+/// The fleet: every machine in `machines` but the canaries, which no run
+/// uses.
 pub fn fleet(store: &Path, machines: &[Machine]) -> Fleet {
     let runs: Vec<(Results, String)> = store::recent_runs(store, LOOK_BACK)
         .into_iter()
@@ -204,8 +205,8 @@ pub fn fleet(store: &Path, machines: &[Machine]) -> Fleet {
         })
         .collect();
     let typical = status::typical_durations(store, None);
-    let machines = machines
-        .iter()
+    let machines = crate::machines::test_machines(machines)
+        .into_iter()
         .map(|machine| FleetMachine {
             name: machine.name.clone(),
             about: machine.about.clone(),

@@ -38,6 +38,7 @@ is the same with an HDMI capture stick, a CH9329 cable and a serial cable.
 | --- | --- | --- |
 | `about` | yes | What the machine is, in one line. |
 | `driver` | yes | How the lab controls it: `qemu`; `amt` for a real machine with Intel AMT; `plug` for a real machine without AMT, powered through a Shelly smart plug, with optional cables to the lab PC for its console, screen, keyboard and mouse; or `redfish` for a server with a BMC (a Dell iDRAC9, as a rule) driven over Redfish and IPMI. |
+| `role` | no | `test` (the default) for a machine tests run on, or `canary` for a machine that runs the release the beta channel serves (below). |
 | `pool` | no | The pool the machine belongs to (below). |
 | `spare` | no | `true` keeps the machine out of a run on its pool, which uses it to run failed tests again (below). Needs `pool`. |
 | `ready` | no | The serial console line that says the machine has booted. Default `Boot complete.` |
@@ -77,6 +78,28 @@ about = "Dell OptiPlex 7040 SFF, Core i5-6500, Intel AMT"
 driver = "amt"
 pool = "optiplex"
 spare = true
+```
+
+## Canaries
+
+A machine file with `role = "canary"` is a canary: a real machine that
+runs the release the beta channel serves, enrolled on that channel. A
+test would wipe its enrollment, so no run or schedule uses it. A canary
+may not be in a pool or a spare: a file with `role = "canary"` and `pool`
+or `spare = true` is an error when the machine files are read, which says
+to remove the key.
+
+`dukovo-lab run` refuses a canary unless the run is given `--canary` and
+its only test is `updates/canary-start`; `--canary` is for `ob lab
+canary`, which installs the canary. `--canary` on a machine that is not a
+canary is refused. Schedules, `grid`, `fleet` and `list` leave canaries
+out, and a schedule or a command that names one by name is refused. A
+canary needs the same keys as a test machine of its driver.
+
+```toml
+about = "A small desktop PC, a canary on the beta channel"
+driver = "plug"
+role = "canary"
 ```
 
 ## Controls
