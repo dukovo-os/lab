@@ -712,3 +712,75 @@ fn machines_check_says_what_a_real_machine_lacks() {
     let (status, _) = setting.run(&["machines", "nonsense"]);
     assert_eq!(status, Some(2));
 }
+
+#[test]
+fn a_canary_is_run_only_with_its_flag_and_its_one_test_and_is_left_out_elsewhere() {
+    let setting = Setting::new("canary");
+    let write = |relative: &str, text: &str| {
+        let path = setting.dir.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "tests/categories.toml",
+        "[[category]]\nname = \"boot\"\ntitle = \"Boot\"\n\n\
+         [[category]]\nname = \"drivers\"\ntitle = \"Drivers\"\n\n\
+         [[category]]\nname = \"updates\"\ntitle = \"Updates\"\n",
+    );
+    write(
+        "tests/updates/canary-start.toml",
+        "about = \"starts a canary\"\ntime = \"1m\"\n[[step]]\nwait = \"ready\"\n",
+    );
+    write(
+        "config/machines/bird.toml",
+        "about = \"a canary\"\ndriver = \"qemu\"\nrole = \"canary\"\n",
+    );
+    let image = setting.image();
+    let refusal = "bird is a canary: only `ob lab canary bird` writes it, and a test would wipe \
+                   its enrollment";
+    let refused = |args: &[&str], words: &str| {
+        let (code, answer) = setting.run(args);
+        assert_eq!(code, Some(2), "{args:?}: {answer}");
+        assert_eq!(answer["error"], words, "{args:?}");
+    };
+    refused(&["run", "boot/ready", "--machine", "bird", "--image", &image], refusal);
+    refused(&["run", "updates/canary-start", "--machine", "bird", "--image", &image], refusal);
+    refused(
+        &[
+            "run",
+            "updates/canary-start",
+            "boot/ready",
+            "--machine",
+            "bird",
+            "--canary",
+            "--image",
+            &image,
+        ],
+        refusal,
+    );
+    refused(
+        &["run", "updates/canary-start", "--machine", "qemu", "--canary", "--image", &image],
+        "qemu is not a canary",
+    );
+    refused(&["schedule", "save", "x", "boot", "--each-build", "--machine", "bird"], refusal);
+
+    // The flag and the one test start it: the run is made, and ends in
+    // the error the pretend qemu-img gives.
+    let args = ["run", "updates/canary-start", "--machine", "bird", "--canary", "--image", &image];
+    let (code, answer) = setting.run(&args);
+    assert_eq!(code, Some(3), "{answer}");
+
+    // The machines list shows the role, and the fleet and the grid leave
+    // the canary out.
+    let (_, listed) = setting.run(&["machines"]);
+    let bird = listed["machines"].as_array().unwrap().iter().find(|m| m["name"] == "bird");
+    assert_eq!(bird.unwrap()["role"], "canary", "{listed}");
+    let (_, fleet) = setting.run(&["fleet"]);
+    let names: Vec<&str> =
+        fleet["machines"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert!(!names.contains(&"bird"), "{fleet}");
+    let (_, grid) = setting.run(&["grid"]);
+    let columns: Vec<&str> =
+        grid["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert!(!columns.contains(&"bird"), "{grid}");
+}

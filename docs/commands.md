@@ -102,13 +102,15 @@ load; and the steps waiting for a person in runs going. With `--json`:
 dukovo-lab machines
 ```
 
-Each machine, its file and who does each control, and its pool if it has
+Each machine, its file and who does each control, its pool if it has
 one (`pool: optiplex`, with `a spare a run on the pool leaves out` for a
-spare; see [Machine files](machine-files.md#pools)). With `--json`:
-`{"machines": [{"name", "about", "file", "driver", "ready", "pool", "spare",
+spare; see [Machine files](machine-files.md#pools)), and its role if it
+is a canary (`role: canary`; see [Machine files](machine-files.md#canaries)).
+With `--json`:
+`{"machines": [{"name", "about", "file", "driver", "ready", "role", "pool", "spare",
 "controls": {"power": "driver", ...}, "qemu": {...}, "amt": {...},
 "plug": {...}, "redfish": {...}}]}`; `pool` and `spare` are left out when there is
-none.
+none, and `role` unless it is `canary`.
 
 ## machines check
 
@@ -146,7 +148,7 @@ See [Real machines](real-machines.md).
 dukovo-lab run <test or category>... | --all | --preset <name> --image <file>
                [--machine <a,b>] [--build <text>] [--linux <dir>] [--redteam <dir>]
                [--fonts <dir>] [--browsers <dir>] [--stick <file>] [--dvd <file>] [--ob <file>]
-               [--with-person] [--no-rerun] [--notify] [--detach]
+               [--with-person] [--no-rerun] [--notify] [--detach] [--canary]
 dukovo-lab run --resume <run> --image <file> [--build <text>] [--detach]
 ```
 
@@ -164,6 +166,13 @@ such as `--machine qemu,pool:optiplex`: the pool's machines, but its
 spares (`spare = true`, see [Machine files](machine-files.md#pools)),
 share the pool's tests out. A machine cannot be named both on its own and
 as a member of a picked pool, and a pool is picked once.
+
+A canary (`role = "canary"`, see [Machine files](machine-files.md#canaries))
+is refused, with ``bird is a canary: only `ob lab canary bird` writes it,
+and a test would wipe its enrollment``, unless the run has `--canary` and
+`updates/canary-start` as its only test. `--canary` takes one machine
+with `--machine`, which must be a canary (`bird is not a canary`
+otherwise). `ob lab canary` passes it.
 
 A pool has one queue of tests. Each of its machines takes the next test
 when it is free, longest first by how long the test took last time on the
@@ -200,8 +209,8 @@ them on the machines they were left on (a machine with nothing left is
 not started), with the options the first run had, which its run.json
 records: `--with-person`, the preset and the kits (`--linux`, `--redteam`, `--fonts`,
 `--browsers`, `--stick`, `--dvd`, `--ob`); a kit given now fills in one the
-run had none of. Give no tests, `--all`, `--preset` or `--machine` with
-it. The new run's run.json names the run it resumes (`resumes`), and
+run had none of. Give no tests, `--all`, `--preset`, `--machine` or
+`--canary` with it. The new run's run.json names the run it resumes (`resumes`), and
 `--resume` refuses, saying why, when:
 
 - the run is still going (`dukovo-lab status` shows it);

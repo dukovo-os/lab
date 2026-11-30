@@ -363,6 +363,15 @@ If one machine of a pool will not start, or its health check benches it,
 the others take its share of the queue and the run says which machine left
 and why (a `machine-out` event). See [run](commands.md#run).
 
+### A canary
+
+A machine file with `role = "canary"` makes the machine a canary, which
+runs the release the beta channel serves and is not a test machine: no
+run, schedule, grid or fleet view uses it, and it is in no pool. `ob lab
+canary` refuses a machine whose file has no MAC address or whose driver
+cannot boot it from the network. See
+[Machine files](machine-files.md#canaries).
+
 ## Safety
 
 - AMT's password stays in its file: it is never written to a log, a

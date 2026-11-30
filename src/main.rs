@@ -162,6 +162,8 @@ Options for run:
   --resume <run>   Run the tests that run did not finish, on its machines,
                    with its options; needs its image and build
   --with-person    Also run Needs you tests, asking a person to do their steps
+  --canary         Run on a canary machine, with updates/canary-start as the
+                   only test; for `ob lab canary`, which installs a canary
   --no-rerun       Do not run a test that failed once more before the run
                    ends (on another machine of its pool, else afresh on the
                    same one); a rerun that passes marks the failure flaky
@@ -262,6 +264,8 @@ struct Arguments {
     detach: bool,
     wait: bool,
     with_person: bool,
+    /// run: run on a canary machine.
+    canary: bool,
     /// run: do not run a failed test once more.
     no_rerun: bool,
     failed: bool,
@@ -364,6 +368,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, Error> {
             "--detach" => arguments.detach = true,
             "--wait" => arguments.wait = true,
             "--with-person" => arguments.with_person = true,
+            "--canary" => arguments.canary = true,
             "--no-rerun" => arguments.no_rerun = true,
             "--failed" => arguments.failed = true,
             "--no-open" => arguments.no_open = true,
@@ -611,7 +616,7 @@ fn list(arguments: &Arguments) -> Result<u8, Error> {
     let all_machines = arguments.load_machines()?;
     let machines: Vec<&Machine> = match &arguments.machine {
         Some(names) => machines::select(&all_machines, names)?,
-        None => all_machines.iter().collect(),
+        None => machines::test_machines(&all_machines),
     };
     let picked = if arguments.names.is_empty() {
         tests.iter().collect()
@@ -687,7 +692,7 @@ fn show(arguments: &Arguments) -> Result<u8, Error> {
         Error::Usage(format!("no test named \"{name}\"; `dukovo-lab list` lists them"))
     })?;
     let all_machines = arguments.load_machines()?;
-    let machines: Vec<&Machine> = all_machines.iter().collect();
+    let machines = machines::test_machines(&all_machines);
     if arguments.json {
         println!("{}", test_detail_json(arguments, test, &machines));
         return Ok(0);
@@ -750,6 +755,9 @@ fn list_machines(arguments: &Arguments) -> Result<u8, Error> {
         let file =
             machine.file.as_ref().map_or("built in".into(), |file| file.display().to_string());
         println!("{}: {} ({file})", machine.name, machine.about);
+        if machine.role == machines::Role::Canary {
+            println!("  role: canary, which only `ob lab canary` runs on");
+        }
         if let Some(pool) = &machine.pool {
             let spare = if machine.spare { ", a spare a run on the pool leaves out" } else { "" };
             println!("  pool: {pool}{spare}");
@@ -779,7 +787,7 @@ fn list_machines(arguments: &Arguments) -> Result<u8, Error> {
 fn check_machines(arguments: &Arguments, names: &[String]) -> Result<u8, Error> {
     let all_machines = arguments.load_machines()?;
     let machines: Vec<&Machine> = if names.is_empty() {
-        all_machines.iter().collect()
+        machines::test_machines(&all_machines)
     } else {
         machines::select(&all_machines, &names.join(","))?
     };
@@ -1022,7 +1030,13 @@ fn pick_requested<'a>(
         }
         _ => return Err(Error::Usage("give tests, --all or --preset: only one".into())),
     };
-    let machines = machines::pick(all_machines, arguments.machine.as_deref().unwrap_or("qemu"))?;
+    let named = arguments.machine.as_deref().unwrap_or("qemu");
+    let machines = if arguments.canary {
+        let ids: Vec<&str> = picked.iter().map(|test| test.id.as_str()).collect();
+        machines::pick_canary(all_machines, named, &ids)?
+    } else {
+        machines::pick(all_machines, named)?
+    };
     let given = |path: &Option<PathBuf>| path.as_ref().map(|path| path.display().to_string());
     let options = bundle::RunOptions {
         with_person: arguments.with_person,
@@ -1053,9 +1067,10 @@ fn pick_unfinished<'a>(
         || arguments.all
         || arguments.preset.is_some()
         || arguments.machine.is_some()
+        || arguments.canary
     {
         return Err(Error::Usage(
-            "--resume runs the tests and machines of that run: give no tests, --all, --preset or --machine with it".into(),
+            "--resume runs the tests and machines of that run: give no tests, --all, --preset, --machine or --canary with it".into(),
         ));
     }
     let plan = resume::plan(store, id, image, arguments.build.as_deref())?;
