@@ -51,7 +51,7 @@ use crate::driver::{ATTACKER_ON_SEGMENT, Driver, SEGMENT_PREFIX_LENGTH, Setup, T
 use crate::findings;
 use crate::health;
 use crate::load;
-use crate::machines::{Control, Machine, Pool, Who};
+use crate::machines::{Control, Machine, Pool, Role, Who};
 use crate::output::{Event, Reporter, short_note};
 use crate::peer::{self, Forward, Job, Ports, Readiness, SKIP_STATUS, Token};
 use crate::redteam::RedteamKit;
@@ -1448,6 +1448,12 @@ impl<'a> Worker<'a> {
         self.attacker_ready = false;
         self.serial = SerialWatch::new(self.driver.serial_log().to_path_buf());
         self.log.push(format!("Boot {}: serial log {}", self.boot, self.relative_serial()));
+        // A canary runs the release as people install it, not the lab
+        // image: it has no lab key or SSH, and nothing of the lab's may
+        // change it, so the test's serial steps do all the waiting.
+        if self.machine.role == Role::Canary {
+            return Ok(None);
+        }
         let note = self.wait_ready(deadline)?;
         let grown = if small_root {
             self.log.push("The test keeps the lab image's small root; it is not grown.".into());

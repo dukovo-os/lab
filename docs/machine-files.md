@@ -92,9 +92,13 @@ to remove the key.
 `dukovo-lab run` refuses a canary unless the run is given `--canary` and
 its only test is `updates/canary-start`; `--canary` is for `ob lab
 canary`, which installs the canary. `--canary` on a machine that is not a
-canary is refused. Schedules, `grid`, `fleet` and `list` leave canaries
-out, and a schedule or a command that names one by name is refused. A
-canary needs the same keys as a test machine of its driver.
+canary is refused. That run writes the canary's disk and boots it as
+for any fresh boot, then waits on the test's serial steps alone: a
+canary has no lab key or SSH, so there is no wait for SSH, no root
+growth, no clock set and no health check. Schedules, `grid`, `fleet` and
+`list` leave canaries out, and a schedule or a command that names one by
+name is refused. A canary needs the same keys as a test machine of its
+driver.
 
 ```toml
 about = "A small desktop PC, a canary on the beta channel"
