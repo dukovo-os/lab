@@ -2265,6 +2265,25 @@ fn a_real_machine_s_root_grows_after_a_fresh_boot_and_before_the_test() {
 }
 
 #[test]
+fn a_canary_s_fresh_boot_waits_on_its_serial_steps_alone_and_runs_nothing_on_it() {
+    let setting = setting_with(&[(
+        "boot/canary-start.toml",
+        "about = \"canary\"\ntime = \"1m\"\nfresh = true\n[[step]]\nserial = \"Boot complete.\"\n",
+    )]);
+    // A machine whose driver grows the root and sets the clock, which a
+    // canary's fresh boot does neither of, nor waits for SSH.
+    let mut canary = setting.qemu.clone();
+    canary.name = "grows".into();
+    canary.role = crate::machines::Role::Canary;
+    let (done, results) = run_with_password(&setting, vec![&canary]);
+    assert_eq!(done.summary, Summary { passed: 1, failed: 0, skipped: 0, errors: 0 });
+    assert_eq!(results.len(), 1);
+    // The fake keeps a driver log only once a command runs on it.
+    let log = fs::read_to_string(done.bundle.join("logs/grows/driver.log")).unwrap_or_default();
+    assert!(!log.lines().any(|line| line.starts_with("ran ")), "{log}");
+}
+
+#[test]
 fn a_real_machine_s_clock_is_set_to_the_lab_pc_s_after_a_fresh_boot() {
     let setting = setting_with(&[(
         "features/uname.toml",
