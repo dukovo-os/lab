@@ -174,6 +174,9 @@ impl PlugDriver {
         let side = lab_side(&settings);
         let lab = side.lab_ip()?;
         let mut netboot = NetBoot::start(&side, &setup.logs.join("plug.log"))?;
+        // It comes to the network on every boot, and its firmware goes on
+        // to the disk when the network GRUB leaves, as it always has.
+        netboot.without_disk_script();
         // Until the first boot, what the console says goes to a scratch log.
         let before = setup.work.join("serial-before.log");
         let console = match &settings.serial {

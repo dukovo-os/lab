@@ -331,10 +331,12 @@ impl AmtDriver {
                 self.serial_log.clone(),
                 self.netboot.script().to_path_buf(),
             );
+            let rest = netboot::disk_script(&image);
             // Before the writer is told to restart: its next boot must not
-            // find the script, and its console goes to the boot's log.
+            // find the writer's script, only the disk's, and its console
+            // goes to the boot's log.
             Box::new(move || {
-                netboot::remove_script(&script);
+                netboot::rest_script(&script, rest.as_deref());
                 let _ = console.switch_to(&next);
             })
         };

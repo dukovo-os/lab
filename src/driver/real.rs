@@ -102,6 +102,12 @@ pub struct NetBoot {
     pub writer: Kit,
     /// The image under test, read once, on the first fresh boot.
     image: Option<Arc<Image>>,
+    /// Whether the writer put the image on the disk, and no writer has
+    /// begun since: the boot script between boots is then the disk's.
+    written: bool,
+    /// Whether the machine gets the disk's boot script between boots
+    /// (docs/net-boot.md): all but a plug machine do.
+    disk_script: bool,
     log: DriverLog,
     /// A second place for what the net-boot server saw, as lines of their
     /// own: the writer's log, on a machine whose writer has no console.
@@ -126,6 +132,8 @@ impl NetBoot {
             script: netboot::script_path(side.tftp, side.mac),
             writer,
             image: None,
+            written: false,
+            disk_script: true,
             log: DriverLog::open(log)?,
             event_copy: None,
         })
@@ -179,6 +187,9 @@ impl NetBoot {
     ///
     /// Fails when the script cannot be written.
     pub fn begin(&mut self, what: &str, offer: Offer, cmdline: &str) -> Result<(), String> {
+        if matches!(offer, Offer::Writer { .. }) {
+            self.written = false;
+        }
         let base = self.server.offer(offer)?;
         let cmdline = cmdline.replace("{base}", &base);
         netboot::write_script(&self.script, &netboot::grub_script(what, &base, &cmdline))?;
@@ -189,9 +200,27 @@ impl NetBoot {
     /// Ends a net boot: its script and offer go, so a later boot from the
     /// network goes on to the disk.
     pub fn finish(&mut self) {
-        netboot::remove_script(&self.script);
+        self.rest();
         self.server.withdraw();
         self.note_server();
+    }
+
+    /// Leaves the boot script as it is between boots: the disk's once the
+    /// writer has put the image on it, none otherwise.
+    fn rest(&self) {
+        let rest = self
+            .image
+            .as_deref()
+            .filter(|_| self.written && self.disk_script)
+            .and_then(netboot::disk_script);
+        netboot::rest_script(&self.script, rest.as_deref());
+    }
+
+    /// Keeps no boot script between boots, for a machine whose firmware
+    /// comes to the network on every boot and goes on to its disk when
+    /// the network GRUB leaves.
+    pub fn without_disk_script(&mut self) {
+        self.disk_script = false;
     }
 
     /// The image under test, read the first time it is wanted.
@@ -231,7 +260,10 @@ impl NetBoot {
         loop {
             self.note_server();
             match self.server.outcome() {
-                Some(Outcome::Written) => return Ok(()),
+                Some(Outcome::Written) => {
+                    self.written = true;
+                    return Ok(());
+                }
                 Some(Outcome::Failed(why)) => return Err(why),
                 None => {}
             }
@@ -257,7 +289,10 @@ impl NetBoot {
 
 impl Drop for NetBoot {
     fn drop(&mut self) {
-        netboot::remove_script(&self.script);
+        // The disk's script stays after the run: the machine's next boot
+        // from the network, by its own boot order or by hand, starts the
+        // disk.
+        self.rest();
     }
 }
 
