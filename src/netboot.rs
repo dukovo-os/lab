@@ -67,6 +67,10 @@ pub struct Image {
     pub sha256: String,
     /// (offset, length) of each run of data, in order, never touching.
     pub extents: Vec<(u64, u64)>,
+    /// The volume ID of its EFI system partition's FAT, as GRUB's
+    /// `search --fs-uuid` takes it, when it has one: what the boot script
+    /// starts the disk by once the image is on it ([`disk_script`]).
+    pub esp: Option<String>,
 }
 
 impl Image {
@@ -95,13 +99,73 @@ impl Image {
             }
             offset += read as u64;
         }
-        Ok(Image { path: path.to_path_buf(), size: offset, sha256: hex(&sha.finish()), extents })
+        let esp = esp_volume(&mut file);
+        Ok(Image {
+            path: path.to_path_buf(),
+            size: offset,
+            sha256: hex(&sha.finish()),
+            extents,
+            esp,
+        })
     }
 
     /// How many bytes the data holds.
     pub fn data_bytes(&self) -> u64 {
         self.extents.iter().map(|(_, length)| length).sum()
     }
+}
+
+/// The EFI system partition's type, as a GPT's entry stores it.
+const ESP_TYPE: [u8; 16] = [
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+];
+
+/// The volume ID of the FAT on the image's EFI system partition, as GRUB
+/// names it (`1a2b-3c4d`); none when the image has no GPT, with sectors
+/// of 512 or 4096 bytes, no EFI system partition, or a FAT that keeps no
+/// ID.
+fn esp_volume(file: &mut File) -> Option<String> {
+    [512, 4096].into_iter().find_map(|sector| esp_volume_with(file, sector))
+}
+
+fn esp_volume_with(file: &mut File, sector: u64) -> Option<String> {
+    let header = read_at(file, sector, 92)?;
+    if &header[..8] != b"EFI PART" {
+        return None;
+    }
+    let number = |at: usize, width: usize| -> Option<u64> {
+        let mut bytes = [0u8; 8];
+        bytes[..width].copy_from_slice(header.get(at..at + width)?);
+        Some(u64::from_le_bytes(bytes))
+    };
+    let (table, count, size) = (number(72, 8)?, number(80, 4)?, number(84, 4)?);
+    if !(128..=4096).contains(&size) || count > 1024 {
+        return None;
+    }
+    let entries = read_at(file, table.checked_mul(sector)?, usize::try_from(count * size).ok()?)?;
+    let size = usize::try_from(size).ok()?;
+    let esp = entries.chunks_exact(size).find(|entry| entry[..16] == ESP_TYPE)?;
+    let first = u64::from_le_bytes(esp[32..40].try_into().ok()?);
+    let boot = read_at(file, first.checked_mul(sector)?, 512)?;
+    if boot[510..] != [0x55, 0xaa] {
+        return None;
+    }
+    // FAT32 counts its FAT's sectors in a field of its own, leaving FAT12
+    // and FAT16's at zero, and keeps its extended fields 28 bytes later:
+    // the signature that says they are there, then the volume ID.
+    let signature = if boot[22..24] == [0, 0] { 66 } else { 38 };
+    if !matches!(boot[signature], 0x28 | 0x29) {
+        return None;
+    }
+    let id = u32::from_le_bytes(boot[signature + 1..signature + 5].try_into().ok()?);
+    Some(format!("{:04x}-{:04x}", id >> 16, id & 0xffff))
+}
+
+/// `length` bytes of `file` from `offset`, when it has them.
+fn read_at(file: &mut File, offset: u64, length: usize) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buffer = vec![0u8; length];
+    (read_full(file, &mut buffer).ok()? == length).then_some(buffer)
 }
 
 /// Reads until `buffer` is full or the file ends.
@@ -435,6 +499,35 @@ pub fn grub_script(what: &str, base: &str, cmdline: &str) -> String {
     )
 }
 
+/// The boot script a machine's network GRUB finds between boots once the
+/// writer has put `image` on its disk: start the disk's EFI system
+/// partition, found by its FAT's volume ID. A firmware may come to the
+/// network first even so: a Dell's BIOS takes a disk whose partitions
+/// have new IDs, as every new build's image has, for a new boot entry and
+/// puts it last. When the partition is not found, the network GRUB goes
+/// on as it would with no script, to the next boot entry. None when the
+/// image's EFI system partition cannot be named.
+pub fn disk_script(image: &Image) -> Option<String> {
+    let volume = image.esp.as_deref()?;
+    Some(format!(
+        "# Written by dukovo-lab once the image was on the disk: start the disk.\n\
+         set timeout=0\n\
+         echo 'dukovo-lab: starting the disk'\n\
+         search --no-floppy --fs-uuid --set=root {volume}\n\
+         chainloader /EFI/BOOT/BOOTX64.EFI\n\
+         boot\n"
+    ))
+}
+
+/// Leaves the machine's boot script as it is between boots: `rest` (the
+/// disk's, [`disk_script`]) when there is one, none otherwise.
+pub fn rest_script(path: &Path, rest: Option<&str>) {
+    match rest {
+        Some(script) if write_script(path, script).is_ok() => {}
+        _ => remove_script(path),
+    }
+}
+
 /// Where the boot script for the machine with network card `mac` goes in
 /// the TFTP folder.
 pub fn script_path(tftp: &Path, mac: &str) -> PathBuf {
@@ -546,6 +639,37 @@ pub mod tests {
         let end = bytes.len() - 1;
         bytes[end] = 0xee;
         let path = dir.path().join("image.img");
+        fs::write(&path, &bytes).unwrap();
+        path
+    }
+
+    /// An image with a GPT whose second partition, from sector 64, is an
+    /// EFI system partition with a FAT32 (or FAT16) of volume ID `id`.
+    pub fn make_esp_image(dir: &TempDir, id: u32, fat32: bool) -> PathBuf {
+        let mut bytes = vec![0u8; 128 * 512];
+        bytes[512..520].copy_from_slice(b"EFI PART");
+        bytes[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        bytes[512 + 80..512 + 84].copy_from_slice(&128u32.to_le_bytes());
+        bytes[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+        // The first partition, GRUB's for a BIOS, then the EFI system
+        // partition.
+        let entries = 2 * 512;
+        bytes[entries..entries + 16].copy_from_slice(b"Hah!IdontNeedEFI");
+        bytes[entries + 32..entries + 40].copy_from_slice(&34u64.to_le_bytes());
+        let esp = entries + 128;
+        bytes[esp..esp + 16].copy_from_slice(&ESP_TYPE);
+        bytes[esp + 32..esp + 40].copy_from_slice(&64u64.to_le_bytes());
+        let boot = 64 * 512;
+        bytes[boot + 510..boot + 512].copy_from_slice(&[0x55, 0xaa]);
+        let signature = if fat32 {
+            66
+        } else {
+            bytes[boot + 22] = 0x20;
+            38
+        };
+        bytes[boot + signature] = 0x29;
+        bytes[boot + signature + 1..boot + signature + 5].copy_from_slice(&id.to_le_bytes());
+        let path = dir.path().join("esp-image.img");
         fs::write(&path, &bytes).unwrap();
         path
     }
@@ -701,6 +825,33 @@ pub mod tests {
         assert_eq!(events[1], "GET kernel");
         server.offer(Offer::Twin { kit: kit(&dir) }).unwrap();
         assert!(!server.loaded());
+    }
+
+    #[test]
+    fn names_the_image_s_efi_system_partition_by_its_fat_s_volume_id() {
+        let dir = TempDir::new("netboot-esp");
+        let image = Image::scan(&make_esp_image(&dir, 0x1a2b_3c4d, true)).unwrap();
+        assert_eq!(image.esp.as_deref(), Some("1a2b-3c4d"));
+        let script = disk_script(&image).unwrap();
+        assert!(script.contains("search --no-floppy --fs-uuid --set=root 1a2b-3c4d\n"));
+        assert!(script.contains("chainloader /EFI/BOOT/BOOTX64.EFI\nboot\n"));
+        let image = Image::scan(&make_esp_image(&dir, 0x0000_beef, false)).unwrap();
+        assert_eq!(image.esp.as_deref(), Some("0000-beef"));
+        // No GPT, so no partition to name: no disk script.
+        let image = Image::scan(&make_image(&dir, 300_000)).unwrap();
+        assert_eq!(image.esp, None);
+        assert_eq!(disk_script(&image), None);
+    }
+
+    #[test]
+    fn the_script_between_boots_is_the_disk_s_or_none() {
+        let dir = TempDir::new("netboot-rest");
+        let path = script_path(dir.path(), "AA:BB:CC:00:11:22");
+        write_script(&path, "the writer's").unwrap();
+        rest_script(&path, Some("the disk's"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the disk's");
+        rest_script(&path, None);
+        assert!(!path.exists());
     }
 
     #[test]

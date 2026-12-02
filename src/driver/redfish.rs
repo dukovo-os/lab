@@ -304,10 +304,12 @@ impl RedfishDriver {
                 self.serial_log.clone(),
                 self.netboot.script().to_path_buf(),
             );
+            let rest = netboot::disk_script(&image);
             // Before the writer is told to restart: its next boot must not
-            // find the script, and its console goes to the boot's log.
+            // find the writer's script, only the disk's, and its console
+            // goes to the boot's log.
             Box::new(move || {
-                netboot::remove_script(&script);
+                netboot::rest_script(&script, rest.as_deref());
                 let _ = console.switch_to(&next);
             })
         };
@@ -838,7 +840,7 @@ impl Driver for RedfishDriver {
 mod tests {
     use super::*;
     use crate::ipmi_sol::fake::script;
-    use crate::netboot::tests::{make_image, pretend_writer};
+    use crate::netboot::tests::{make_esp_image, make_image, pretend_writer};
     use crate::redfish::fake::{FakeBmc, PASSWORD, USER, entry};
     use crate::stop::Stop;
     use crate::testing::TempDir;
@@ -985,6 +987,22 @@ mod tests {
 
     fn log(bench: &Bench) -> String {
         fs::read_to_string(bench.dir.path().join("logs/redfish.log")).unwrap()
+    }
+
+    #[test]
+    fn once_the_image_is_on_the_disk_a_boot_from_the_network_starts_the_disk() {
+        let mut bench = bench("redfish-disk-script", false);
+        bench.driver.setup.image = make_esp_image(&bench.dir, 0x9d51_7ab7, true);
+        bench.driver.boot_fresh().unwrap();
+        assert!(wait_for(bench.driver.serial_log(), "Boot complete."));
+        // A Dell that put the network first again, as it does when the
+        // disk's partitions have new IDs, still comes to the disk.
+        let path = netboot::script_path(&bench.driver.settings.tftp, MAC);
+        let script = fs::read_to_string(&path).unwrap();
+        assert!(script.contains("search --no-floppy --fs-uuid --set=root 9d51-7ab7\n"));
+        // And it stays once the run is over.
+        drop(bench.driver);
+        assert_eq!(fs::read_to_string(&path).unwrap(), script);
     }
 
     #[test]

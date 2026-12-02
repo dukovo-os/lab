@@ -29,7 +29,9 @@ exit
 ```
 
 A machine with no boot script, booted from the network by its own boot
-order or by hand, so goes on to its disk.
+order or by hand, so goes on to its next boot entry, which is its disk
+on most firmware. Once the writer has written an image, the machine
+has a script for the boot from its disk (below).
 
 ## One boot
 
@@ -62,10 +64,31 @@ order or by hand, so goes on to its disk.
    plug (the `plug` driver) has no AMT to ask: its firmware boots from
    the network before its disk every time, so the driver power-cycles
    the plug, and the same follows.
-3. The script is removed as the boot ends, before the writer restarts
-   the machine, so the boot after goes on to the disk. On a plug machine
-   that boot, and every later power on, still goes to the network first,
-   finds no script, and the network GRUB leaves for the disk.
+3. As the boot ends, before the writer restarts the machine, the
+   writer's script gives way to the disk's, so the boot after goes on to
+   the disk. The disk's script stays between boots and after the run,
+   and the next writer's replaces it:
+
+   ```
+   set timeout=0
+   echo 'dukovo-lab: starting the disk'
+   search --no-floppy --fs-uuid --set=root <volume ID>
+   chainloader /EFI/BOOT/BOOTX64.EFI
+   boot
+   ```
+
+   It names the image's EFI system partition by its FAT's volume ID, so
+   it starts the disk the writer wrote even on a machine whose firmware
+   comes to the network first when it should not: a Dell's BIOS takes a
+   disk whose partitions have new IDs, as each new build's image has,
+   for a new boot entry and puts it after the network, and its Boot
+   Manager, not the next entry, follows a network GRUB that leaves.
+
+   An image with no GPT and EFI system partition the lab can read has no
+   disk script, and nor has a plug machine: their script is removed. A
+   plug machine's boot after the writer, and every later power on,
+   still goes to the network first, finds no script, and the network
+   GRUB leaves for the disk.
 
 The writer's command line is its kit's, then:
 
