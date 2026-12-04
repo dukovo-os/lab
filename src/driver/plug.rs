@@ -173,7 +173,7 @@ impl PlugDriver {
             .map_err(|err| format!("making the machine's folders: {err}"))?;
         let side = lab_side(&settings);
         let lab = side.lab_ip()?;
-        let mut netboot = NetBoot::start(&side, &setup.logs.join("plug.log"))?;
+        let mut netboot = NetBoot::start(&side, setup.secure_boot, &setup.logs.join("plug.log"))?;
         // It comes to the network on every boot, and its firmware goes on
         // to the disk when the network GRUB leaves, as it always has.
         netboot.without_disk_script();
@@ -503,7 +503,7 @@ fn await_set_up(hid: &mut Ch9329, stop: &crate::stop::Stop) -> Result<(), String
 }
 
 /// What the machine file says about the lab network.
-fn lab_side(settings: &PlugSettings) -> LabSide<'_> {
+pub fn lab_side(settings: &PlugSettings) -> LabSide<'_> {
     LabSide {
         lab_address: &settings.lab_address,
         boot_port: settings.boot_port,
@@ -1032,6 +1032,7 @@ mod tests {
             key: None,
             redteam: None,
             ob: None,
+            secure_boot: false,
             stop: Stop::default(),
         };
         let mut driver = PlugDriver::new(settings, setup).unwrap();

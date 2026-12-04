@@ -107,6 +107,62 @@ bundle: `logs/<machine>/writer-<n>.log` for the writer,
 console the lab reads: its `writer-<n>.log` holds the requests the
 writer made, and the lines it posts to `log`.
 
+## A machine with Secure Boot on
+
+A machine file with `secure_boot = true` ([Machine files](machine-files.md#secure-boot))
+has Secure Boot on, with Dukovo's certificate enrolled beside
+Microsoft's. The network GRUB `ob lab` builds is not signed, so for
+such a machine dnsmasq hands out Ubuntu's signed chain instead, and the
+writer boots a signed kernel. `ob lab` fetches and installs these only
+when a machine file asks, each pinned by SHA-256 in `ob`'s source, and
+`dukovo-lab machines check` names any that is missing.
+
+| Part | Where | What |
+| --- | --- | --- |
+| Shim | `dukovo-lab/secure/shimx64.efi` in the TFTP folder | `shimx64.efi.signed` of Ubuntu's `shim-signed`, which Microsoft signed. dnsmasq's boot file for a secure machine. |
+| Signed network GRUB | `dukovo-lab/secure/grubx64.efi` | `grubnetx64.efi.signed` of `grub-efi-amd64-signed`, which Canonical signed. Shim starts the file `grubx64.efi` from the folder it came from, so it has that name there, beside the shim and apart from the unsigned `dukovo-lab/grubx64.efi`. |
+| Its configuration | `grub/grub.cfg` in the TFTP folder | The one file the signed GRUB reads (below). |
+| The writer's kernel | `signed_kernel` in `kit.toml`, a file beside the kernel | The signed kernel of the `linux-image` package of the Linux version `ob` pins for the lab. The writer's initrd is the plain kit's. A kit with no `signed_kernel` cannot start a secure machine. |
+
+dnsmasq tags the secure machines (`dhcp-host=<mac>,set:secureboot,...`)
+and has two boot lines for x86-64 UEFI clients, one for the tag and one
+for the rest: a plain machine's boot file does not change.
+
+The chain is shim, which checks the GRUB against the keys in the
+firmware's `db` or its own built-in Canonical certificate; the GRUB,
+which checks the kernel through shim; then the kernel. GRUB under
+Secure Boot is locked down: it refuses `insmod`, so the boot script of
+a secure machine leaves out `insmod http` (the signed GRUB has `http`
+and `tftp` built in) and is otherwise the one above. The firmware needs
+Microsoft's certificate in `db` for the shim, which is why
+`secureboot enroll dukovo` keeps it.
+
+### Where the signed GRUB looks for its configuration
+
+Checked against the package's own network image, `grubnetx64.efi.signed`
+(its embedded script and `$prefix`), not recalled: the image's prefix
+is `/grub`, on the server it was fetched from, here the TFTP server
+`10.77.0.1`. Its embedded script, run first, is `normal`
+over the memdisk's `grub.cfg`, and that file tries, in this order:
+
+1. `$prefix/x86_64-efi/grub.cfg`, that is `grub/x86_64-efi/grub.cfg` in
+   the TFTP folder, and if it is not there,
+2. `$prefix/grub.cfg`, that is `grub/grub.cfg`.
+
+There is no lookup by MAC address, nor by IP address. So the lab
+installs one fixed file, `grub/grub.cfg`, and that file does what the
+unsigned network GRUB's script does:
+
+```
+source (tftp)/dukovo-lab/boot/${net_default_mac}.cfg
+exit
+```
+
+The machine's boot script, `dukovo-lab/boot/<mac>.cfg`, is written as
+for any machine. A secure machine with no boot script leaves for its
+next boot entry, as a plain one does. `x86_64-efi/grub.cfg` is left
+free, because it is read first and would hide this file.
+
 ## The writer's protocol
 
 Every path is under the base URL, and is 404 once the boot is over.

@@ -758,6 +758,9 @@ fn list_machines(arguments: &Arguments) -> Result<u8, Error> {
         if machine.role == machines::Role::Canary {
             println!("  role: canary, which only `ob lab canary` runs on");
         }
+        if machine.secure_boot {
+            println!("  secure boot: yes (docs/machine-files.md says what that means here)");
+        }
         if let Some(pool) = &machine.pool {
             let spare = if machine.spare { ", a spare a run on the pool leaves out" } else { "" };
             println!("  pool: {pool}{spare}");
@@ -797,12 +800,25 @@ fn check_machines(arguments: &Arguments, names: &[String]) -> Result<u8, Error> 
         let screen = [Control::Keys, Control::Mouse, Control::Screen]
             .into_iter()
             .any(|control| machine.who(control) == Who::Driver);
-        let checks = match (&machine.amt, &machine.plug, &machine.redfish) {
-            (Some(settings), _, _) => driver::amt::check(settings, Some(&key), screen),
-            (None, Some(settings), _) => driver::plug::check(settings, Some(&key)),
-            (None, None, Some(settings)) => driver::redfish::check(settings, Some(&key), screen),
-            (None, None, None) => Vec::new(),
+        let (mut checks, side) = match (&machine.amt, &machine.plug, &machine.redfish) {
+            (Some(settings), _, _) => (
+                driver::amt::check(settings, Some(&key), screen),
+                Some(driver::amt::lab_side(settings)),
+            ),
+            (None, Some(settings), _) => {
+                (driver::plug::check(settings, Some(&key)), Some(driver::plug::lab_side(settings)))
+            }
+            (None, None, Some(settings)) => (
+                driver::redfish::check(settings, Some(&key), screen),
+                Some(driver::redfish::lab_side(settings)),
+            ),
+            (None, None, None) => (Vec::new(), None),
         };
+        if machine.secure_boot
+            && let Some(side) = side
+        {
+            checks.extend(driver::real::check_secure_chain(&side));
+        }
         results.push((machine, checks));
     }
     let programs = lab_pc_programs(arguments);

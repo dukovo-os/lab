@@ -42,6 +42,10 @@ pub const KIT_FILE: &str = "kit.toml";
 pub struct Kit {
     /// The kernel, booted directly by the driver.
     pub kernel: PathBuf,
+    /// The same kernel as Ubuntu signs it, for a machine that starts with
+    /// Secure Boot on: shim checks the signature before the network GRUB
+    /// starts the kernel. Only the writer's kit has one.
+    pub signed_kernel: Option<PathBuf>,
     pub initrd: PathBuf,
     /// The kernel's command line, which must send its console to the
     /// first serial port.
@@ -59,6 +63,7 @@ pub struct Kit {
 #[serde(deny_unknown_fields)]
 struct KitFile {
     kernel: String,
+    signed_kernel: Option<String>,
     initrd: String,
     cmdline: String,
     done: String,
@@ -95,6 +100,11 @@ impl Kit {
         };
         let kit = Kit {
             kernel: in_dir(&file.kernel, "kernel")?,
+            signed_kernel: file
+                .signed_kernel
+                .as_deref()
+                .map(|name| in_dir(name, "signed_kernel"))
+                .transpose()?,
             initrd: in_dir(&file.initrd, "initrd")?,
             cmdline: file.cmdline,
             done: file.done,
@@ -390,6 +400,32 @@ mod tests {
             assert!(Kit::read(dir.path()).is_err(), "{bad}");
         }
         assert!(Kit::read(&dir.path().join("nowhere")).is_err());
+    }
+
+    #[test]
+    fn a_kit_may_name_a_signed_kernel_beside_its_kernel() {
+        let dir = crate::testing::TempDir::new("kit-signed");
+        dir.write("vmlinuz", "kernel");
+        dir.write("vmlinuz-signed", "signed kernel");
+        dir.write("initramfs.img", "initrd");
+        let kit = |extra: &str| {
+            dir.write(
+                KIT_FILE,
+                &format!(
+                    "kernel = \"vmlinuz\"\ninitrd = \"initramfs.img\"\n\
+                     cmdline = \"console=ttyS0\"\ndone = \"done\"\n{extra}"
+                ),
+            );
+            Kit::read(dir.path())
+        };
+        assert_eq!(kit("").unwrap().signed_kernel, None);
+        let signed = kit("signed_kernel = \"vmlinuz-signed\"\n").unwrap();
+        assert_eq!(signed.signed_kernel, Some(dir.path().join("vmlinuz-signed")));
+        assert_eq!(signed.kernel, dir.path().join("vmlinuz"));
+        for bad in ["signed_kernel = \"missing\"\n", "signed_kernel = \"../vmlinuz\"\n"] {
+            let err = kit(bad).unwrap_err();
+            assert!(err.contains("its signed_kernel is a file beside it"), "{err}");
+        }
     }
 
     #[test]

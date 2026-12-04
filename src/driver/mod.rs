@@ -390,6 +390,9 @@ pub struct Setup {
     /// Dukovo's ob, whose `ob disc-drive` is a QEMU machine's drive of
     /// music CDs, when the run was given it.
     pub ob: Option<PathBuf>,
+    /// Whether the machine starts with Secure Boot on, as its machine
+    /// file's `secure_boot` says.
+    pub secure_boot: bool,
     /// Set when the run is stopped: long waits end early.
     pub stop: Stop,
 }
