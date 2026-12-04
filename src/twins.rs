@@ -216,6 +216,7 @@ mod tests {
             fs::write(dir.path().join("initrd"), initrd).unwrap();
             Kit {
                 kernel: dir.path().join("vmlinuz"),
+                signed_kernel: None,
                 initrd: dir.path().join("initrd"),
                 cmdline: "console=ttyS0".into(),
                 done: "done".into(),

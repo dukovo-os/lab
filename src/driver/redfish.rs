@@ -133,7 +133,11 @@ impl RedfishDriver {
         fs::create_dir_all(&setup.logs)
             .and_then(|()| fs::create_dir_all(&setup.work))
             .map_err(|err| format!("making the machine's folders: {err}"))?;
-        let mut netboot = NetBoot::start(&lab_side(&settings), &setup.logs.join("redfish.log"))?;
+        let mut netboot = NetBoot::start(
+            &lab_side(&settings),
+            setup.secure_boot,
+            &setup.logs.join("redfish.log"),
+        )?;
         let redfish = Arc::new(Redfish::new(
             &base_url(&settings),
             &settings.user,
@@ -640,7 +644,7 @@ fn ipmi_sign(settings: &RedfishSettings) -> ipmi_sol::Sign {
 }
 
 /// What the machine file says about the lab network.
-fn lab_side(settings: &RedfishSettings) -> LabSide<'_> {
+pub fn lab_side(settings: &RedfishSettings) -> LabSide<'_> {
     LabSide {
         lab_address: &settings.lab_address,
         boot_port: settings.boot_port,
@@ -955,6 +959,7 @@ mod tests {
             key: None,
             redteam: None,
             ob: None,
+            secure_boot: false,
             stop: Stop::default(),
         };
         let driver = RedfishDriver::new(settings, setup).unwrap();
@@ -1375,6 +1380,7 @@ mod tests {
             key: None,
             redteam: None,
             ob: None,
+            secure_boot: false,
             stop: Stop::default(),
         };
         let mut driver = RedfishDriver::new(settings, setup).unwrap();

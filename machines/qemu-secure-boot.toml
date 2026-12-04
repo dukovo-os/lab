@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 The Dukovo contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+# An example machine file: copy it to ~/.config/dukovo-lab/machines/ to
+# run tests on a QEMU machine whose firmware has Secure Boot, in setup mode.
+# Each fresh boot gets an empty variable store, with no keys, and the
+# test `updates/secure-boot` enrolls Dukovo's certificate from inside.
+# docs/machine-files.md lists every key.
+
+about = "QEMU with OVMF's Secure Boot build, in setup mode"
+driver = "qemu"
+secure_boot = true

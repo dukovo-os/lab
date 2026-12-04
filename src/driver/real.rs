@@ -100,6 +100,9 @@ pub struct NetBoot {
     script: PathBuf,
     /// The writer's kit.
     pub writer: Kit,
+    /// Whether the machine starts with Secure Boot on: its GRUB is
+    /// Ubuntu's signed one, and its writer's kernel is the signed one.
+    secure_boot: bool,
     /// The image under test, read once, on the first fresh boot.
     image: Option<Arc<Image>>,
     /// Whether the writer put the image on the disk, and no writer has
@@ -116,21 +119,34 @@ pub struct NetBoot {
 
 impl NetBoot {
     /// Reads the writer's kit, starts the net-boot server and opens the
-    /// driver's log at `log`.
+    /// driver's log at `log`. A machine with `secure_boot` gets the kit's
+    /// signed kernel in place of its kernel.
     ///
     /// # Errors
     ///
-    /// Fails when the kit is missing, the server cannot listen, or the
-    /// log cannot be made.
-    pub fn start(side: &LabSide<'_>, log: &Path) -> Result<NetBoot, String> {
-        let writer = Kit::read(side.writer).map_err(|err| {
+    /// Fails when the kit is missing, or has no signed kernel for a
+    /// machine that needs one, the server cannot listen, or the log
+    /// cannot be made.
+    pub fn start(side: &LabSide<'_>, secure_boot: bool, log: &Path) -> Result<NetBoot, String> {
+        let mut writer = Kit::read(side.writer).map_err(|err| {
             format!("{err} (the writer's kit; `ob lab` installs it in {})", side.writer.display())
         })?;
+        if secure_boot {
+            writer.kernel = writer.signed_kernel.take().ok_or_else(|| {
+                format!(
+                    "the writer's kit in {} has no signed_kernel, and this machine starts with \
+                     Secure Boot on, whose shim refuses an unsigned kernel; `ob lab` installs the \
+                     signed one once a machine file says secure_boot = true",
+                    side.writer.display()
+                )
+            })?;
+        }
         let server = Server::start(side.lab_ip()?, side.boot_port)?;
         Ok(NetBoot {
             server,
             script: netboot::script_path(side.tftp, side.mac),
             writer,
+            secure_boot,
             image: None,
             written: false,
             disk_script: true,
@@ -192,7 +208,10 @@ impl NetBoot {
         }
         let base = self.server.offer(offer)?;
         let cmdline = cmdline.replace("{base}", &base);
-        netboot::write_script(&self.script, &netboot::grub_script(what, &base, &cmdline))?;
+        netboot::write_script(
+            &self.script,
+            &netboot::grub_script(what, &base, &cmdline, self.secure_boot),
+        )?;
         self.note(&format!("net boot: {what}, boot script {}", self.script.display()));
         Ok(())
     }
@@ -462,6 +481,45 @@ pub fn found(check: &'static str, result: Result<String, (Verdict, String)>) -> 
     Check { check, verdict, detail }
 }
 
+/// The checks of the signed chain a machine with `secure_boot = true`
+/// starts from: Ubuntu's shim and network GRUB, the configuration the
+/// GRUB reads, and the signed kernel in the writer's kit.
+pub fn check_secure_chain(side: &LabSide<'_>) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for (check, file) in [
+        ("signed shim", netboot::SECURE_SHIM_FILE),
+        ("signed grub", netboot::SECURE_GRUB_FILE),
+        ("signed grub config", netboot::SECURE_GRUB_CONFIG),
+    ] {
+        let path = side.tftp.join(file);
+        checks.push(found(
+            check,
+            if path.is_file() {
+                Ok(format!("{} is there", path.display()))
+            } else {
+                Err(problem(format!(
+                    "{} is missing: `ob lab` puts it there for machines with secure_boot = true",
+                    path.display()
+                )))
+            },
+        ));
+    }
+    checks.push(found(
+        "signed writer kernel",
+        match Kit::read(side.writer) {
+            Ok(kit) if kit.signed_kernel.is_some() => {
+                Ok(format!("the writer's kit in {} has a signed kernel", side.writer.display()))
+            }
+            Ok(_) => Err(problem(format!(
+                "the writer's kit in {} has no signed_kernel: `ob lab` installs it",
+                side.writer.display()
+            ))),
+            Err(err) => Err(problem(format!("{err}: `ob lab` installs it"))),
+        },
+    ));
+    checks
+}
+
 /// The checks of what the lab PC itself needs for a real machine: its
 /// address on the lab network, the net-boot server's ports, the TFTP
 /// folder and network GRUB, the writer's kit and the lab key.
@@ -525,4 +583,98 @@ pub fn check_lab_side(side: &LabSide<'_>, key: Option<&Path>) -> Vec<Check> {
         },
     ));
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    fn side<'a>(dir: &'a TempDir, tftp: &'a Path, writer: &'a Path) -> LabSide<'a> {
+        let _ = dir;
+        LabSide { lab_address: "127.0.0.1", boot_port: 0, tftp, mac: "AA:BB:CC:00:11:22", writer }
+    }
+
+    fn kit(dir: &TempDir, signed: bool) {
+        dir.write("writer/vmlinuz", "KERNEL");
+        dir.write("writer/vmlinuz-signed", "SIGNED");
+        dir.write("writer/initrd", "INITRD");
+        let signed = if signed { "signed_kernel = \"vmlinuz-signed\"\n" } else { "" };
+        dir.write(
+            "writer/kit.toml",
+            &format!(
+                "kernel = \"vmlinuz\"\n{signed}initrd = \"initrd\"\n\
+                 cmdline = \"console=ttyS0\"\ndone = \"done\"\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn a_secure_boot_machine_boots_the_kit_s_signed_kernel_and_a_plain_one_its_kernel() {
+        let dir = TempDir::new("real-signed-kernel");
+        kit(&dir, true);
+        let (tftp, writer) = (dir.path().join("tftp"), dir.path().join("writer"));
+        let log = dir.path().join("net.log");
+        let plain = NetBoot::start(&side(&dir, &tftp, &writer), false, &log).unwrap();
+        assert_eq!(plain.writer.kernel, writer.join("vmlinuz"));
+        let secure = NetBoot::start(&side(&dir, &tftp, &writer), true, &log).unwrap();
+        assert_eq!(secure.writer.kernel, writer.join("vmlinuz-signed"));
+    }
+
+    #[test]
+    fn a_kit_without_a_signed_kernel_is_refused_for_a_secure_boot_machine_and_says_what_to_do() {
+        let dir = TempDir::new("real-no-signed-kernel");
+        kit(&dir, false);
+        let (tftp, writer) = (dir.path().join("tftp"), dir.path().join("writer"));
+        let log = dir.path().join("net.log");
+        assert!(NetBoot::start(&side(&dir, &tftp, &writer), false, &log).is_ok());
+        let Err(err) = NetBoot::start(&side(&dir, &tftp, &writer), true, &log) else {
+            panic!("an unsigned kit should not start a secure boot machine");
+        };
+        assert!(
+            err.contains("has no signed_kernel") && err.contains("secure_boot = true"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_secure_boot_machine_gets_a_script_the_signed_grub_can_run() {
+        let dir = TempDir::new("real-signed-script");
+        kit(&dir, true);
+        let (tftp, writer) = (dir.path().join("tftp"), dir.path().join("writer"));
+        let log = dir.path().join("net.log");
+        let mut secure = NetBoot::start(&side(&dir, &tftp, &writer), true, &log).unwrap();
+        let offer = Offer::Twin { kit: secure.writer.clone() };
+        secure.begin("the writer", offer, "console=ttyS0").unwrap();
+        let script = fs::read_to_string(secure.script()).unwrap();
+        assert!(!script.contains("insmod") && script.contains("/kernel console=ttyS0\n"));
+        let mut plain = NetBoot::start(&side(&dir, &tftp, &writer), false, &log).unwrap();
+        let offer = Offer::Twin { kit: plain.writer.clone() };
+        plain.begin("the writer", offer, "console=ttyS0").unwrap();
+        assert!(fs::read_to_string(plain.script()).unwrap().contains("insmod http\n"));
+    }
+
+    #[test]
+    fn the_secure_chain_check_names_each_missing_file_and_the_kit_s_signed_kernel() {
+        let dir = TempDir::new("real-secure-check");
+        kit(&dir, false);
+        let (tftp, writer) = (dir.path().join("tftp"), dir.path().join("writer"));
+        let checks = check_secure_chain(&side(&dir, &tftp, &writer));
+        let words: Vec<&str> = checks.iter().map(|check| check.check).collect();
+        assert_eq!(
+            words,
+            ["signed shim", "signed grub", "signed grub config", "signed writer kernel"]
+        );
+        assert!(checks.iter().all(|check| check.verdict == Verdict::Problem), "{checks:?}");
+        assert!(checks[0].detail.contains("dukovo-lab/secure/shimx64.efi is missing"));
+        assert!(checks[2].detail.contains("grub/grub.cfg is missing"));
+        for file in
+            [netboot::SECURE_SHIM_FILE, netboot::SECURE_GRUB_FILE, netboot::SECURE_GRUB_CONFIG]
+        {
+            dir.write(&format!("tftp/{file}"), "signed");
+        }
+        kit(&dir, true);
+        let checks = check_secure_chain(&side(&dir, &tftp, &writer));
+        assert!(checks.iter().all(|check| check.verdict == Verdict::Ok), "{checks:?}");
+    }
 }

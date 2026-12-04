@@ -129,6 +129,38 @@ const OVMF_PATHS: &[(&str, &str)] = &[
     ("/usr/share/edk2-ovmf/x64/OVMF_CODE.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"),
 ];
 
+/// Where distributions install OVMF's Secure Boot build, as (code,
+/// variables) pairs. The variable store is the empty one, with no platform
+/// key, so the firmware starts in setup mode, where `secureboot enroll`
+/// writes the keys. The `.ms.fd` code of Debian and Ubuntu is the same
+/// build as the `.secboot.fd` one; their `.ms.fd` stores hold Microsoft's
+/// keys already and are not used.
+const OVMF_SECURE_PATHS: &[(&str, &str)] = &[
+    // Debian and Ubuntu, including Linux Mint (4 MiB build, then 2 MiB)
+    ("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+    ("/usr/share/OVMF/OVMF_CODE_4M.ms.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+    ("/usr/share/OVMF/OVMF_CODE.secboot.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
+    // Fedora
+    ("/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
+    // Arch Linux
+    ("/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
+];
+
+/// What OVMF's Secure Boot build needs of the machine. It keeps its
+/// variables in SMM, so the machine needs System Management Mode, and its
+/// flash must refuse a write that does not come from SMM, or any program
+/// could write the keys. S3 is off because that build cannot resume from
+/// it. The same arguments the Dukovo boot tests give their Secure Boot
+/// machines.
+const SECURE_BOOT_OPTIONS: [&str; 6] = [
+    "-machine",
+    "smm=on",
+    "-global",
+    "driver=cfi.pflash01,property=secure,value=on",
+    "-global",
+    "ICH9-LPC.disable_s3=1",
+];
+
 /// The virtual size of each boot's disk. The image's own disk is about
 /// 1 GiB with a 512 MiB root, too little for a test that installs a PHP
 /// or PostgreSQL bundle or a website; the overlay is sparse, so the room
@@ -352,6 +384,11 @@ impl Qemu {
         };
         let ovmf = match settings.firmware {
             Firmware::Bios => None,
+            Firmware::Uefi if setup.secure_boot => Some(find_ovmf_secure().ok_or(
+                "Secure Boot machines need OVMF's Secure Boot build (Mint: apt install ovmf, which \
+                 has OVMF_CODE_4M.secboot.fd), or set DUKOVO_LAB_OVMF_SECURE_CODE and \
+                 DUKOVO_LAB_OVMF_SECURE_VARS to it and its build's empty variable store",
+            )?),
             Firmware::Uefi => Some(find_ovmf().ok_or(
                 "UEFI machines need OVMF (Mint: apt install ovmf), or set DUKOVO_LAB_OVMF_CODE and DUKOVO_LAB_OVMF_VARS",
             )?),
@@ -504,6 +541,9 @@ impl Qemu {
             "-qmp".into(),
             format!("unix:{},server=on,wait=off", option_value(&self.qmp_socket())),
         ];
+        if self.setup.secure_boot {
+            args.extend(SECURE_BOOT_OPTIONS.iter().map(ToString::to_string));
+        }
         if let Some((code, _)) = &self.ovmf {
             args.push("-drive".into());
             args.push(format!("if=pflash,format=raw,readonly=on,file={}", option_value(code)));
@@ -1847,6 +1887,35 @@ fn find_ovmf() -> Option<(PathBuf, PathBuf)> {
         .find(|(code, vars)| code.is_file() && vars.is_file())
 }
 
+/// The code and the empty variable store of OVMF's Secure Boot build:
+/// `DUKOVO_LAB_OVMF_SECURE_CODE` and `DUKOVO_LAB_OVMF_SECURE_VARS`
+/// together, or else a pair of [`OVMF_SECURE_PATHS`]. The two come as a
+/// pair, never one from each place: a store of another build's size is a
+/// firmware that does not start.
+fn find_ovmf_secure() -> Option<(PathBuf, PathBuf)> {
+    secure_ovmf(
+        std::env::var_os("DUKOVO_LAB_OVMF_SECURE_CODE"),
+        std::env::var_os("DUKOVO_LAB_OVMF_SECURE_VARS"),
+        Path::is_file,
+    )
+}
+
+/// [`find_ovmf_secure`] with the environment's two variables and the test
+/// for a file given.
+fn secure_ovmf(
+    code: Option<std::ffi::OsString>,
+    vars: Option<std::ffi::OsString>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<(PathBuf, PathBuf)> {
+    if let (Some(code), Some(vars)) = (code, vars) {
+        return Some((code.into(), vars.into()));
+    }
+    OVMF_SECURE_PATHS
+        .iter()
+        .map(|&(code, vars)| (PathBuf::from(code), PathBuf::from(vars)))
+        .find(|(code, vars)| is_file(code) && is_file(vars))
+}
+
 /// A TCP port on 127.0.0.1 that nothing listens on now.
 fn free_port() -> Result<u16, String> {
     let listener =
@@ -1912,6 +1981,7 @@ mod tests {
             key: None,
             redteam: None,
             ob: None,
+            secure_boot: false,
             stop: crate::stop::Stop::default(),
         };
         Qemu::new(settings, setup).unwrap()
@@ -2252,6 +2322,110 @@ mod tests {
         let big = RedteamKit { memory: Some("3G".into()), ..kit };
         let words = qemu.attacker_arguments(40022, Some((&big, "ssh-ed25519 AAAA lab\n")));
         assert_eq!(after(&words, "-m"), "3G");
+    }
+
+    /// A machine of `Qemu::new`'s, whose arguments are read and which is
+    /// never started; none when QEMU is not installed.
+    fn unstarted(dir: &TempDir, secure_boot: bool) -> Option<Qemu> {
+        Command::new(QEMU).arg("--version").output().ok()?;
+        let mut qemu = start(dir, Firmware::Bios);
+        qemu.setup.secure_boot = secure_boot;
+        qemu.ovmf = Some(("/ovmf/CODE,x.fd".into(), "/ovmf/VARS.fd".into()));
+        Some(qemu)
+    }
+
+    #[test]
+    fn a_secure_boot_machine_gets_smm_and_a_flash_that_refuses_writes_from_outside_it() {
+        let dir = TempDir::new("qemu-secure-arguments");
+        let Some(qemu) = unstarted(&dir, true) else { return };
+        let words = qemu.arguments();
+        let joined = words.join(" ");
+        assert!(joined.contains("-M q35 "), "{joined}");
+        assert!(joined.contains("-machine smm=on -global"), "{joined}");
+        assert!(joined.contains("-global driver=cfi.pflash01,property=secure,value=on"));
+        assert!(joined.contains("-global ICH9-LPC.disable_s3=1"), "{joined}");
+        // The code stays read-only and the store is writable, as for the
+        // plain build, and a comma in a path is doubled.
+        assert!(joined.contains("if=pflash,format=raw,readonly=on,file=/ovmf/CODE,,x.fd"));
+        assert!(joined.contains("-drive if=pflash,format=raw,file="), "{joined}");
+        assert!(joined.contains("vars-0.fd"), "{joined}");
+    }
+
+    #[test]
+    fn a_machine_without_secure_boot_gets_none_of_its_arguments() {
+        let dir = TempDir::new("qemu-plain-arguments");
+        let Some(qemu) = unstarted(&dir, false) else { return };
+        let joined = qemu.arguments().join(" ");
+        for word in ["smm=on", "cfi.pflash01", "disable_s3"] {
+            assert!(!joined.contains(word), "{word} in {joined}");
+        }
+    }
+
+    #[test]
+    fn each_fresh_boot_of_a_secure_boot_machine_has_an_empty_variable_store_of_its_own() {
+        let dir = TempDir::new("qemu-secure-store");
+        let Some(mut qemu) = unstarted(&dir, true) else { return };
+        let template = dir.path().join("empty-vars.fd");
+        fs::write(&template, b"EMPTY").unwrap();
+        qemu.ovmf = Some((PathBuf::from("code.fd"), template.clone()));
+        fs::create_dir_all(&qemu.setup.work).unwrap();
+        fs::create_dir_all(&qemu.setup.logs).unwrap();
+        qemu.next_boot().unwrap();
+        let first = qemu.variables();
+        // What the guest's enrollment wrote stays through the boot's
+        // restarts, and the next fresh boot starts from the template.
+        fs::write(&first, b"ENROLLED").unwrap();
+        qemu.next_boot().unwrap();
+        assert_ne!(qemu.variables(), first);
+        assert_eq!(fs::read(qemu.variables()).unwrap(), b"EMPTY");
+        assert_eq!(fs::read(&first).unwrap(), b"ENROLLED");
+        assert_eq!(fs::read(&template).unwrap(), b"EMPTY");
+    }
+
+    #[test]
+    fn the_secure_code_is_found_with_the_empty_store_of_its_build() {
+        let installed = |present: &'static [&'static str]| {
+            move |path: &Path| present.iter().any(|file| path == Path::new(file))
+        };
+        let found = secure_ovmf(
+            None,
+            None,
+            installed(&[
+                "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+                "/usr/share/OVMF/OVMF_VARS_4M.fd",
+                "/usr/share/OVMF/OVMF_VARS.fd",
+            ]),
+        );
+        assert_eq!(
+            found,
+            Some((
+                "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd".into(),
+                "/usr/share/OVMF/OVMF_VARS_4M.fd".into()
+            ))
+        );
+        // Debian's .ms.fd code is the Secure Boot build too, with the
+        // plain store, never the .ms.fd one that holds keys.
+        let ms = secure_ovmf(
+            None,
+            None,
+            installed(&["/usr/share/OVMF/OVMF_CODE_4M.ms.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"]),
+        );
+        assert_eq!(ms.unwrap().0, Path::new("/usr/share/OVMF/OVMF_CODE_4M.ms.fd"));
+        // The code of one build is not given the store of another's.
+        let code_only = installed(&["/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"]);
+        assert_eq!(secure_ovmf(None, None, code_only), None);
+        assert_eq!(secure_ovmf(None, None, installed(&[])), None);
+    }
+
+    #[test]
+    fn the_environment_names_the_secure_code_and_its_store_together() {
+        let none = |_: &Path| false;
+        assert_eq!(secure_ovmf(Some("/a/code.fd".into()), None, none), None);
+        assert_eq!(secure_ovmf(None, Some("/a/vars.fd".into()), none), None);
+        assert_eq!(
+            secure_ovmf(Some("/a/code.fd".into()), Some("/a/vars.fd".into()), none),
+            Some(("/a/code.fd".into(), "/a/vars.fd".into()))
+        );
     }
 
     #[test]

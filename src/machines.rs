@@ -637,6 +637,12 @@ pub struct Machine {
     /// reruns and bisects.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub spare: bool,
+    /// Whether the machine starts with Secure Boot on and Dukovo's test or
+    /// release authority enrolled: a QEMU machine under OVMF's Secure Boot
+    /// build with an empty variable store, which is the firmware's setup
+    /// mode, or a real machine whose firmware has been set up so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub secure_boot: bool,
     /// For a QEMU machine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qemu: Option<QemuSettings>,
@@ -669,6 +675,7 @@ impl Machine {
             role: Role::Test,
             pool: None,
             spare: false,
+            secure_boot: false,
             qemu: Some(QemuSettings::default()),
             amt: None,
             plug: None,
@@ -783,6 +790,8 @@ struct MachineFile {
     pool: Option<String>,
     #[serde(default)]
     spare: bool,
+    #[serde(default)]
+    secure_boot: bool,
     qemu: Option<QemuSettings>,
     amt: Option<AmtSettings>,
     plug: Option<PlugSettings>,
@@ -879,7 +888,21 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
     }
     let plug_settings = file.plug.as_ref().filter(|_| file.driver == DriverKind::Plug);
     let mut controls = driver_controls(&file.driver, plug_settings);
+    // The Linux twin boots from the network with the writer's unsigned
+    // kernel, which the shim of a machine that starts with Secure Boot on
+    // refuses.
+    let signed_chain_only = file.secure_boot && file.driver != DriverKind::Qemu;
+    if signed_chain_only {
+        controls.remove(&Control::Linux);
+    }
     for (control, who) in file.controls {
+        if signed_chain_only && control == Control::Linux && who == Who::Driver {
+            return Err(bad(
+                "a real machine with secure_boot = true has no Linux twin: the twin's kernel is \
+                 not signed, and the machine's shim refuses it"
+                    .into(),
+            ));
+        }
         // A file may hand a control to a person or take it away, but cannot
         // make a driver do what it cannot.
         if who == Who::Driver && controls.get(&control) != Some(&Who::Driver) {
@@ -978,6 +1001,13 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
     };
     if let Some(settings) = &qemu {
         check_qemu(settings).map_err(bad)?;
+        if file.secure_boot && settings.firmware == Firmware::Bios {
+            return Err(bad(
+                "secure_boot = true needs UEFI firmware: SeaBIOS has no Secure Boot, so remove \
+                 secure_boot or qemu.firmware = \"bios\""
+                    .into(),
+            ));
+        }
     }
     if let Some(settings) = &amt {
         check_amt(settings).map_err(bad)?;
@@ -998,6 +1028,7 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
         role: file.role,
         pool: file.pool,
         spare: file.spare,
+        secure_boot: file.secure_boot,
         qemu,
         amt,
         plug,
@@ -2070,6 +2101,80 @@ mod tests {
         assert!(
             !is_machine_ref("pool:") && !is_machine_ref("pool:Boxes") && !is_machine_ref("a:b")
         );
+    }
+
+    #[test]
+    fn a_machine_file_says_whether_its_firmware_starts_with_secure_boot_on() {
+        let dir = TempDir::new("machines-secure-boot");
+        dir.write("secure.toml", "about = \"x\"\ndriver = \"qemu\"\nsecure_boot = true\n");
+        dir.write(
+            "secure-off.toml",
+            "about = \"x\"\ndriver = \"qemu\"\nsecure_boot = false\n[qemu]\nfirmware = \"bios\"\n",
+        );
+        dir.write("plain.toml", "about = \"x\"\ndriver = \"qemu\"\n");
+        dir.write(
+            "real.toml",
+            "about = \"x\"\ndriver = \"amt\"\nsecure_boot = true\n[amt]\n\
+             address = \"10.77.0.10\"\npassword_file = \"p\"\nmac = \"aa:bb:cc:00:11:22\"\n\
+             disk = \"S3Z5NB0K\"\n",
+        );
+        let machines = load(dir.path()).unwrap();
+        let on = |name: &str| machines.iter().find(|m| m.name == name).unwrap().secure_boot;
+        assert!(on("secure") && on("real"));
+        assert!(!on("secure-off") && !on("plain") && !on("qemu"));
+        // The list for `ob lab` names the key only where it is on.
+        let json = serde_json::to_value(&machines).unwrap();
+        let named = |name: &str| json.as_array().unwrap().iter().find(|m| m["name"] == name);
+        assert_eq!(named("real").unwrap()["secure_boot"], true);
+        assert!(named("plain").unwrap().get("secure_boot").is_none());
+    }
+
+    #[test]
+    fn a_real_machine_with_secure_boot_has_no_linux_twin_and_a_qemu_machine_keeps_it() {
+        let real = |extra: &str| {
+            format!(
+                "about = \"x\"\ndriver = \"amt\"\nsecure_boot = true\n{extra}[amt]\n\
+                 address = \"10.77.0.10\"\npassword_file = \"p\"\nmac = \"aa:bb:cc:00:11:22\"\n\
+                 disk = \"S3Z5NB0K\"\n"
+            )
+        };
+        let dir = TempDir::new("machines-secure-twin");
+        dir.write("real.toml", &real(""));
+        dir.write("qemu.toml", "about = \"x\"\ndriver = \"qemu\"\nsecure_boot = true\n");
+        let machines = load(dir.path()).unwrap();
+        let who =
+            |name: &str| machines.iter().find(|m| m.name == name).unwrap().who(Control::Linux);
+        assert_eq!(who("real"), Who::None);
+        assert_eq!(who("qemu"), Who::Driver);
+        // Naming it as the driver's is refused, in words about the cause.
+        let dir = TempDir::new("machines-secure-twin-bad");
+        dir.write("real.toml", &real("[controls]\nlinux = \"driver\"\n"));
+        let Err(Error::Usage(message)) = load(dir.path()) else {
+            panic!("a signed-chain machine's Linux twin should not load");
+        };
+        assert!(
+            message.contains("has no Linux twin") && message.contains("real.toml"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn secure_boot_needs_uefi_firmware_and_says_so() {
+        let dir = TempDir::new("machines-secure-bios");
+        dir.write(
+            "old.toml",
+            "about = \"x\"\ndriver = \"qemu\"\nsecure_boot = true\n[qemu]\nfirmware = \"bios\"\n",
+        );
+        let Err(Error::Usage(message)) = load(dir.path()) else {
+            panic!("a BIOS machine with Secure Boot should not load");
+        };
+        assert!(
+            message.contains("old.toml") && message.contains("needs UEFI firmware"),
+            "{message}"
+        );
+        let dir = TempDir::new("machines-secure-word");
+        dir.write("odd.toml", "about = \"x\"\ndriver = \"qemu\"\nsecure_boot = \"yes\"\n");
+        assert!(load(dir.path()).is_err());
     }
 
     /// A QEMU machine file with the role line `role`.

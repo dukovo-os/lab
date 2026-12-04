@@ -447,6 +447,7 @@ pub fn run(
             key: request.key.clone(),
             redteam: request.redteam.clone(),
             ob: request.ob.clone(),
+            secure_boot: machine.secure_boot,
             stop: stop.clone(),
         };
         let shared = &shared;

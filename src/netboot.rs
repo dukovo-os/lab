@@ -49,6 +49,23 @@ pub const PLAN_VERSION: u32 = 1;
 /// machines as their boot file. `ob lab` builds and installs it.
 pub const GRUB_FILE: &str = "dukovo-lab/grubx64.efi";
 
+/// The signed first stage a machine that starts with Secure Boot on gets
+/// instead, in the TFTP folder: Ubuntu's shim, which Microsoft signed.
+/// `ob lab` installs it when a machine file says `secure_boot = true`.
+pub const SECURE_SHIM_FILE: &str = "dukovo-lab/secure/shimx64.efi";
+
+/// Ubuntu's network GRUB, which Canonical signed, beside the shim in the
+/// TFTP folder under the name the shim asks for its second stage by (its
+/// default loader), `grubx64.efi`. It is not [`GRUB_FILE`], whose GRUB
+/// `ob lab` builds unsigned.
+pub const SECURE_GRUB_FILE: &str = "dukovo-lab/secure/grubx64.efi";
+
+/// The configuration file Ubuntu's network GRUB reads, in the TFTP folder
+/// (docs/net-boot.md says why this one): its prefix is `/grub` on the
+/// server it came from, and its built-in script sources `grub.cfg` there.
+/// `ob lab` writes a script into it that reads the machine's boot script.
+pub const SECURE_GRUB_CONFIG: &str = "grub/grub.cfg";
+
 /// How many ports the server listens on, from the machine file's
 /// `boot_port`: boots take them in turn.
 pub const PORTS: u16 = 4;
@@ -483,15 +500,18 @@ fn send_data(stream: &TcpStream, image: &Image) -> io::Result<()> {
 }
 
 /// The GRUB script for one boot: load `kit`'s kernel and initrd from
-/// `base` (the boot's URL), with `cmdline`.
-pub fn grub_script(what: &str, base: &str, cmdline: &str) -> String {
+/// `base` (the boot's URL), with `cmdline`. Ubuntu's signed GRUB, which a
+/// machine with Secure Boot on starts, has `http` built in and refuses
+/// `insmod` under Secure Boot, so `secure_boot` leaves it out.
+pub fn grub_script(what: &str, base: &str, cmdline: &str, secure_boot: bool) -> String {
     // GRUB names an HTTP server as (http,<host:port>) and takes paths on it.
     let rest = base.trim_start_matches("http://");
     let (server, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let insmod = if secure_boot { "" } else { "insmod http\n" };
     format!(
         "# Written by dukovo-lab for one boot, and removed once it has begun.\n\
          set timeout=0\n\
-         insmod http\n\
+         {insmod}\
          echo 'dukovo-lab: loading {what}'\n\
          linux (http,{server})/{path}kernel {cmdline}\n\
          initrd (http,{server})/{path}initrd\n\
@@ -857,7 +877,8 @@ pub mod tests {
     #[test]
     fn boot_scripts_load_from_the_lab_pc() {
         let script =
-            grub_script("the writer", "http://10.77.0.1:7431/abc/", "console=ttyS4,115200");
+            grub_script("the writer", "http://10.77.0.1:7431/abc/", "console=ttyS4,115200", false);
+        assert!(script.contains("insmod http\n"));
         assert!(script.contains("linux (http,10.77.0.1:7431)/abc/kernel console=ttyS4,115200\n"));
         assert!(script.contains("initrd (http,10.77.0.1:7431)/abc/initrd\n"));
         let dir = TempDir::new("netboot-script");
@@ -867,5 +888,30 @@ pub mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), script);
         remove_script(&path);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_signed_grubs_script_has_no_insmod_and_loads_the_same_files() {
+        let plain =
+            grub_script("the writer", "http://10.77.0.1:7431/abc/", "console=ttyS4,115200", false);
+        let signed =
+            grub_script("the writer", "http://10.77.0.1:7431/abc/", "console=ttyS4,115200", true);
+        // Ubuntu's GRUB has http built in, and under Secure Boot it
+        // refuses insmod, so the one line is all that differs.
+        assert!(!signed.contains("insmod"), "{signed}");
+        assert_eq!(plain.replace("insmod http\n", ""), signed);
+    }
+
+    #[test]
+    fn the_signed_chain_lies_beside_each_other_in_the_tftp_folder() {
+        // The shim asks for its second stage by the name `grubx64.efi` in
+        // the folder it was fetched from, and the signed GRUB reads
+        // `grub/grub.cfg` of the server's root: neither may be the
+        // unsigned network GRUB's file.
+        let folder = |file: &str| Path::new(file).parent().unwrap().to_path_buf();
+        assert_eq!(folder(SECURE_SHIM_FILE), folder(SECURE_GRUB_FILE));
+        assert_eq!(Path::new(SECURE_GRUB_FILE).file_name().unwrap(), "grubx64.efi");
+        assert_ne!(SECURE_GRUB_FILE, GRUB_FILE);
+        assert_eq!(SECURE_GRUB_CONFIG, "grub/grub.cfg");
     }
 }

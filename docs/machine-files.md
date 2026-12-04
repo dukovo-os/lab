@@ -41,6 +41,7 @@ is the same with an HDMI capture stick, a CH9329 cable and a serial cable.
 | `role` | no | `test` (the default) for a machine tests run on, or `canary` for a machine that runs the release the beta channel serves (below). |
 | `pool` | no | The pool the machine belongs to (below). |
 | `spare` | no | `true` keeps the machine out of a run on its pool, which uses it to run failed tests again (below). Needs `pool`. |
+| `secure_boot` | no | `true` for a machine that tests Secure Boot (below). Default `false`. |
 | `ready` | no | The serial console line that says the machine has booted. Default `Boot complete.` |
 | `[controls]` | no | Who does each control (below). |
 | `[qemu]` | no | A QEMU machine's hardware (below). |
@@ -175,6 +176,35 @@ QEMU needs `qemu-system-x86`, `qemu-utils` and, for UEFI, `ovmf` (the
 Mint and Ubuntu package names). OVMF is looked for where distributions
 install it; `DUKOVO_LAB_OVMF_CODE` and `DUKOVO_LAB_OVMF_VARS` name other
 files.
+
+## Secure Boot
+
+`secure_boot = true` says the machine starts with Secure Boot's keys of
+its own and, for a real machine, with Secure Boot on. What it does
+depends on the driver:
+
+- A `qemu` machine starts OVMF's Secure Boot build (`OVMF_CODE_4M.secboot.fd`,
+  or the distribution's `*secboot*` or `*.ms.fd` code file) on a q35
+  machine with SMM, and a new, empty variable store each run: the
+  firmware is in setup mode, with no keys, and a test enrolls them
+  (`secureboot enroll dukovo --yes`). QEMU gets `-machine smm=on`,
+  `-global driver=cfi.pflash01,property=secure,value=on` and
+  `-global ICH9-LPC.disable_s3=1`, the code file read-only and the
+  store a copy in the run's folder. `firmware = "bios"` is refused with
+  it. `DUKOVO_LAB_OVMF_SECURE_CODE` and `DUKOVO_LAB_OVMF_SECURE_VARS`
+  name other files, the code and the empty store of the same build.
+  [machines/qemu-secure-boot.toml](../machines/qemu-secure-boot.toml) is
+  an example.
+- A real machine (`amt`, `plug` or `redfish`) is one whose firmware has
+  Dukovo's test or release certificate enrolled and Secure Boot on, so
+  it cannot start the lab's own network GRUB. It is booted from Ubuntu's
+  signed chain, with a signed kernel for the writer
+  ([Net boot](net-boot.md#a-machine-with-secure-boot-on)). Such a
+  machine has no Linux twin, whose kernel is not signed: its `linux`
+  control is `none`, and `linux = "driver"` is refused.
+
+`dukovo-lab machines` says which machines have it, and `machines check`
+checks a real one's signed files.
 
 ## AMT settings
 

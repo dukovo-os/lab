@@ -146,7 +146,8 @@ impl AmtDriver {
         fs::create_dir_all(&setup.logs)
             .and_then(|()| fs::create_dir_all(&setup.work))
             .map_err(|err| format!("making the machine's folders: {err}"))?;
-        let mut netboot = NetBoot::start(&lab_side(&settings), &setup.logs.join("amt.log"))?;
+        let mut netboot =
+            NetBoot::start(&lab_side(&settings), setup.secure_boot, &setup.logs.join("amt.log"))?;
         let amt = Arc::new(Amt::new(&settings.address, &settings.user, &password, tls.clone()));
         let sign = Sign {
             address: ports.redirection,
@@ -598,7 +599,7 @@ fn amt_host(settings: &AmtSettings) -> &str {
 }
 
 /// What the machine file says about the lab network.
-fn lab_side(settings: &AmtSettings) -> LabSide<'_> {
+pub fn lab_side(settings: &AmtSettings) -> LabSide<'_> {
     LabSide {
         lab_address: &settings.lab_address,
         boot_port: settings.boot_port,
@@ -936,6 +937,7 @@ mod tests {
             key: None,
             redteam: None,
             ob: None,
+            secure_boot: false,
             stop: Stop::default(),
         };
         let screen = if tls {
