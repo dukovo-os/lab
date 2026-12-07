@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bench::KitAbout;
 use crate::clock::Utc;
 
 /// The version of the bundle's JSON formats.
@@ -68,12 +69,26 @@ pub struct RunRecord {
     /// gives again. Runs from before it was recorded have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<RunOptions>,
+    /// The Linux kit the run was given, when it was given one. Runs from
+    /// before it was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_kit: Option<LinuxKitRecord>,
     /// Counts of results, once the run has ended.
     pub summary: Option<Summary>,
     /// Whether `dukovo-lab stop` cut the run short; the tests it did not
     /// finish are skipped, with the reason.
     #[serde(default)]
     pub stopped: bool,
+}
+
+/// The Linux kit a run was given, in run.json: which kit it was, by its
+/// files, and what its `kit.toml` says it is made of.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LinuxKitRecord {
+    /// The kit's identity, as `twins::kit_id` gives it.
+    pub id: String,
+    /// The kit's `[about]`; none when the kit has none.
+    pub about: Option<KitAbout>,
 }
 
 /// The options a run was given, in run.json: whether a person was at the
@@ -302,6 +317,7 @@ pub fn new_run_id(started: Utc) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bench::KitPackage;
     use crate::testing::TempDir;
 
     #[test]
@@ -327,6 +343,7 @@ mod tests {
             stopped: false,
             resumes: None,
             options: None,
+            linux_kit: None,
         };
         let bundle = Bundle::create(store.path(), record.clone()).unwrap();
         let path = store.path().join("runs/2026-11-07").join(&id).join("run.json");
@@ -337,5 +354,50 @@ mod tests {
             bundle.relative(&bundle.logs("qemu").join("serial-1.log")),
             "logs/qemu/serial-1.log"
         );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("linux_kit"), "a run without a kit has no key for it: {text}");
+    }
+
+    #[test]
+    fn run_json_keeps_the_kit_a_run_was_given_with_or_without_its_about() {
+        let store = TempDir::new("bundle-kit");
+        let record = |id: &str, about| RunRecord {
+            schema: SCHEMA,
+            id: id.into(),
+            harness: "dukovo-lab 0.1.0".into(),
+            started: Utc::from_seconds(1_794_065_412).rfc3339(),
+            ended: None,
+            build: None,
+            image: "out/lab/dukovo.img".into(),
+            machines: vec![],
+            pools: Vec::new(),
+            tests: vec![],
+            preset: None,
+            schedule: None,
+            summary: None,
+            stopped: false,
+            resumes: None,
+            options: None,
+            linux_kit: Some(LinuxKitRecord { id: "c0ffee".into(), about }),
+        };
+        let about = KitAbout {
+            distribution: "Ubuntu 26.04 LTS".into(),
+            kernel: "7.0.0-48-generic".into(),
+            packages: vec![KitPackage { name: "linux-image.deb".into(), sha256: "ab".repeat(32) }],
+        };
+        for (id, about) in [("20261107-153012-0001", Some(about)), ("20261107-153012-0002", None)] {
+            let record = record(id, about);
+            let bundle = Bundle::create(store.path(), record.clone()).unwrap();
+            let text = fs::read_to_string(bundle.dir().join("run.json")).unwrap();
+            let read: RunRecord = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, record);
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["linux_kit"]["id"], "c0ffee");
+            // A kit without an about says so with null, not by leaving the key out.
+            assert_eq!(
+                json["linux_kit"]["about"].is_null(),
+                record.linux_kit.unwrap().about.is_none()
+            );
+        }
     }
 }

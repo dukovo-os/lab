@@ -244,18 +244,33 @@ A machine runs one run at a time. When a picked machine is busy with
 another run, `run` exits 4 and runs nothing.
 
 `--linux` names the folder of a Linux kit: `kit.toml` and the kernel and
-initramfs it names, which performance tests' `bench` steps measure
-Dukovo against (see [test files](test-files.md#performance-tests)).
-`ob lab` builds the kit and passes it. Without one, tests with bench
-steps are skipped. A kit's `kit.toml`:
+initramfs it names, which performance tests' `bench` and `measure` steps
+measure Dukovo against (see [test files](test-files.md#performance-tests)).
+`ob lab` builds the kit and passes it. Without one, tests with bench or
+measure steps are skipped. A kit's `kit.toml`:
 
 ```toml
 kernel = "vmlinuz"            # beside kit.toml
 initrd = "linux-bench.cpio"   # beside kit.toml; its first program runs the benchmarks
-cmdline = "console=ttyS0 panic=-1 quiet mitigations=off"
+cmdline = "console=ttyS0 panic=-1 quiet linux-bench.clock=base linux-bench.scaling"
 done = "linux-bench: done"    # what the serial console says once every benchmark has run
 time = "15m"                  # optional: how long the benchmarks take; a test that measures the twin adds it to its time limit
+
+[about]                       # optional: what this Linux is made of, for a result that is published
+distribution = "Ubuntu 26.04 LTS"
+kernel = "7.0.0-48-generic"   # as uname -r gives it
+packages = [
+  { name = "linux-image-unsigned-7.0.0-48-generic_7.0.0-48.48_amd64.deb", sha256 = "<64 lowercase hex digits>" },
+]
 ```
+
+`[about]` needs all three keys and at least one package, each with its
+file name and the SHA-256 of the file in 64 lowercase hexadecimal digits;
+a kit that does not name its packages leaves the table out. A run given a
+kit records it in run.json when it starts, as `linux_kit`: `id`, the
+SHA-256 of the kit's kernel and then its initramfs, and `about`, the
+table as written or `null`. A run without a kit has no `linux_kit`, and
+neither do runs from before it was recorded.
 
 `--redteam` names the folder of a red-team kit: the Linux that the
 attacker of a test with `attacker = "linux"` boots from, in place of a
@@ -595,6 +610,42 @@ in a file only its owner reads; steps with `root = true` give it to
 elevate ([test files](test-files.md#running-as-root)). With `--json`:
 `{"public_key": "<path>", "made": true, "password_file": "<path>", "made_password": false}`.
 
+## perf export
+
+```
+dukovo-lab perf export --machine <name> --build <text> --out <file> [--runs <n>]
+```
+
+Writes a machine's result file for dukovo.org's performance page, in
+the format `dukovo-performance/1` that Dukovo's
+`docs/performance/README.md` describes (Dukovo's ADR 1001). The file is
+made of every run in the store of the test `performance/public` on the
+machine whose build is `--build`, in the order they ran: there is no list
+or window of runs to give, so no run is chosen for its numbers. Run the
+test by name with `--no-rerun`, once per run the file needs; each run
+boots the machine's Linux twin and then Dukovo, so the two take turns.
+
+Each run is kept whole, Dukovo's rows from its `measure` steps' notes and
+Linux's from the twin's console log of that run, `linux-boot-<boot>.log`.
+A run is thrown away, and named in the file's `discarded` with the
+reason, when its test did not pass the first time (the file says only
+that it failed, was skipped or that the lab broke, never the lab's own
+words), or when the two systems' times for one CPU cycle as the
+benchmarks started (`cpu_cycle`) or as they ended (`cpu_cycle_end`) are
+more than 2% apart, as a share of the slower. A row is in the file when
+both systems printed it in a kept run; the clock rows are in `clock`
+instead. `source.run_ids` lists every run the file was made from.
+
+It writes nothing, and exits 2, when fewer than `--runs` runs (default 5)
+can be kept, saying why each run was thrown away; when the machine file
+has no [`[public]`](machine-files.md#public-label) table, the only name
+the file gives the machine; when a kept run's run.json names no Linux
+kit (`linux_kit`), the kept runs measured different kits, or the kit has
+no `[about]`; and when the file would hold any value of the machine file
+outside `[public]` (an address, a serial number, the machine's name),
+which it names by its key and not its value. With `--json` it prints the
+file; without, the path it wrote.
+
 ## Exit status
 
 | Status | Meaning |
@@ -613,7 +664,7 @@ Each run writes `runs/<YYYY-MM-DD>/<run id>/` under the store, laid out
 as dukovo-os/lab-results keeps runs:
 
 ```
-run.json                  what ran: build, image, machines, tests, preset, start and end
+run.json                  what ran: build, image, machines, tests, preset, Linux kit, start and end
 results.json              each test's result on each machine, step by step, with the lab PC's load at each step
 events.jsonl              what happened as it happened: run's JSON lines, every one
 logs/<machine>/           serial-<boot>.log, qemu-<boot>.log, <category>-<test>.log, <category>-<test>-crashes.txt, and the traces of failed browser steps

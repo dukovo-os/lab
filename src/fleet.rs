@@ -294,6 +294,7 @@ mod tests {
             stopped: false,
             resumes: None,
             options: None,
+            linux_kit: None,
         };
         let bundle = Bundle::create(store.path(), record).unwrap();
         bundle

@@ -329,6 +329,9 @@ pub enum Step {
     Sleep(Duration),
     /// Runs a benchmark program and holds its rows to Linux's.
     Bench(Bench),
+    /// Runs a benchmark program and keeps every row it prints, without
+    /// holding any to Linux's.
+    Measure(Measure),
     /// Waits until the screen shows every one of these texts.
     Screen(Vec<String>),
     /// Waits until the screen no longer shows this text.
@@ -453,6 +456,16 @@ pub struct Bench {
     pub rows: Vec<String>,
     /// The most each row may take, as a share of Linux's time.
     pub limit: f64,
+}
+
+/// What a `measure` step runs: a benchmark program whose rows the run keeps
+/// whole, for a result that is published rather than judged here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Measure {
+    /// The benchmark program, run over SSH as a `run` step's command is.
+    pub command: String,
+    /// Run as root, through elevate with the lab password.
+    pub root: bool,
 }
 
 /// The bar a row is held to unless its step says: parity with Linux, as
@@ -631,7 +644,7 @@ impl Step {
             Step::Screenshot(_) | Step::Screen(_) | Step::ScreenGone(_) => Some(Control::Screen),
             Step::WaitReady | Step::Sleep(_) => None,
             // It also runs over SSH: see `Test::controls`.
-            Step::Bench(_) => Some(Control::Linux),
+            Step::Bench(_) | Step::Measure(_) => Some(Control::Linux),
         }
     }
 
@@ -650,13 +663,14 @@ impl Step {
                     | Step::Serve(_)
                     | Step::Browser(_)
                     | Step::Bench(_)
+                    | Step::Measure(_)
             )
     }
 
     /// How long this step may be silent before it ends as stalled, in
     /// `test`, or none when it never stalls. Only a `run` step and a wait
     /// for console text can: the rest are quiet by design (a wait, a
-    /// person's step, a benchmark, a boot, a browser) or watch something
+    /// person's step, a benchmark, a measurement, a boot, a browser) or watch something
     /// else (the screen, the lab PC).
     pub fn stall_limit(&self, test: &Test) -> Option<Duration> {
         let (own, default) = match self {
@@ -788,6 +802,10 @@ impl Step {
                     bench.limit
                 )
             }
+            Step::Measure(measure) => {
+                let who = if measure.root { " as root" } else { "" };
+                format!("measure `{}`{who} and keep its rows", measure.command)
+            }
         }
     }
 }
@@ -845,8 +863,9 @@ impl Test {
             .filter(|(index, _)| !(required_only && self.optional_steps.contains(index)))
             .filter_map(|(_, step)| step.control())
             .collect();
-        // A bench step runs its program over SSH as well as booting Linux.
-        if self.steps.iter().any(|step| matches!(step, Step::Bench(_))) {
+        // A bench or measure step runs its program over SSH as well as
+        // booting Linux.
+        if self.steps.iter().any(|step| matches!(step, Step::Bench(_) | Step::Measure(_))) {
             controls.insert(Control::Ssh);
         }
         // An attack runs commands on the attacker, but the harness also
@@ -905,6 +924,7 @@ impl Test {
             Step::Run(command) => command.root || types_it(command),
             Step::Host(command) => types_it(command),
             Step::Bench(bench) => bench.root,
+            Step::Measure(measure) => measure.root,
             Step::Type(text) => text.contains(PASSWORD_TOKEN),
             // The harness elevates on both machines to give them their
             // addresses on the private network, so any attack needs it.
@@ -1033,6 +1053,7 @@ struct StepFile {
     screenshot: Option<String>,
     wait: Option<String>,
     bench: Option<String>,
+    measure: Option<String>,
     rows: Option<Vec<String>>,
     limit: Option<f64>,
     screen: Option<OneOrMore>,
@@ -1396,6 +1417,7 @@ fn parse_step(step: StepFile, folder: &Path) -> Result<Step, String> {
         ("screenshot", step.screenshot.is_some()),
         ("wait", step.wait.is_some()),
         ("bench", step.bench.is_some()),
+        ("measure", step.measure.is_some()),
         ("screen", step.screen.is_some()),
         ("screen_gone", step.screen_gone.is_some()),
         ("type", step.typed.is_some()),
@@ -1409,7 +1431,7 @@ fn parse_step(step: StepFile, folder: &Path) -> Result<Step, String> {
     match given.as_slice() {
         [] => {
             return Err(
-                "no action: give one of run, attack, host, browser, serial, power, link, usb, card, sd, disc, floppy, keys, type, point, click, screen, screen_gone, screenshot, wait or bench"
+                "no action: give one of run, attack, host, browser, serial, power, link, usb, card, sd, disc, floppy, keys, type, point, click, screen, screen_gone, screenshot, wait, bench or measure"
                     .into(),
             );
         }
@@ -1458,8 +1480,8 @@ fn parse_step(step: StepFile, folder: &Path) -> Result<Step, String> {
                 .into(),
         );
     }
-    if step.root.is_some() && !matches!(given[0], "run" | "bench" | "attack" | "host") {
-        return Err("root goes only with run, bench, attack or host".into());
+    if step.root.is_some() && !matches!(given[0], "run" | "bench" | "measure" | "attack" | "host") {
+        return Err("root goes only with run, bench, measure, attack or host".into());
     }
     if step.input.is_some() && !matches!(given[0], "run" | "host") {
         return Err("input goes only with run or host".into());
@@ -1551,6 +1573,12 @@ fn parse_step(step: StepFile, folder: &Path) -> Result<Step, String> {
     }
     if let Some(command) = step.bench {
         return parse_bench(command, step.root, step.rows, step.limit);
+    }
+    if let Some(command) = step.measure {
+        if command.trim().is_empty() {
+            return Err("measure needs the benchmark program to run".into());
+        }
+        return Ok(Step::Measure(Measure { command, root: step.root.unwrap_or(false) }));
     }
     if let Some(text) = step.serial {
         if text.is_empty() {
@@ -2133,6 +2161,48 @@ mod tests {
                 why.contains("step 1: optional is only for a step that needs a control"),
                 "{why}"
             );
+        }
+    }
+
+    #[test]
+    fn a_measure_step_runs_a_program_and_takes_only_root() {
+        let dir = TempDir::new("suite-measure");
+        dir.write(
+            "performance/public.toml",
+            "about = \"x\"\ntime = \"1m\"\n[[step]]\nmeasure = \"/system/tests/posix/bench\"\n\
+             [[step]]\nmeasure = \"/system/tests/posix/bench --scaling\"\nroot = true\n",
+        );
+        let test = &load(dir.path()).unwrap()[0];
+        let measure =
+            |command: &str, root| Step::Measure(Measure { command: command.into(), root });
+        assert_eq!(test.steps[0], measure("/system/tests/posix/bench", false));
+        assert_eq!(test.steps[1], measure("/system/tests/posix/bench --scaling", true));
+        assert_eq!(
+            test.steps[1].describe(),
+            "measure `/system/tests/posix/bench --scaling` as root and keep its rows"
+        );
+        // It boots the Linux twin and runs over SSH, as a bench step does.
+        assert!(test.controls().contains(&Control::Linux));
+        assert!(test.controls().contains(&Control::Ssh));
+        assert!(test.uses_password());
+
+        for (step, complaint) in [
+            ("measure = \" \"", "measure needs the benchmark program to run"),
+            ("measure = \"b\"\nrows = [\"fork\"]", "rows goes only with bench"),
+            ("measure = \"b\"\nlimit = 1.5", "limit goes only with bench"),
+            ("measure = \"b\"\nrun = \"true\"", "one action per step"),
+            (
+                "measure = \"b\"\noptional = true",
+                "optional is only for a step that needs a control",
+            ),
+        ] {
+            let dir = TempDir::new("suite-measure-bad");
+            dir.write(
+                "performance/bad.toml",
+                &format!("about = \"x\"\ntime = \"1m\"\n[[step]]\n{step}\n"),
+            );
+            let Err(Error::Usage(why)) = load(dir.path()) else { panic!("{step} loaded") };
+            assert!(why.contains(complaint), "{step}: {why}");
         }
     }
 

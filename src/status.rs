@@ -616,6 +616,7 @@ mod tests {
             stopped: false,
             resumes: None,
             options: None,
+            linux_kit: None,
         }
     }
 

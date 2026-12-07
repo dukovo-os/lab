@@ -76,6 +76,7 @@ Each step has exactly one action key, and only the options that go with it.
 | --- | --- | --- | --- |
 | `run = "<command>"` | `exit` (default 0), `expect`, `expect_not`, `root`, `input`, `or_skip` | Runs the command over SSH as the `lab` account, or as root with `root = true` (see below). Passes when it exits with `exit` and its output (standard output and errors together) holds every `expect` text and no `expect_not` text. Each of those is a string or a list of strings. `input` is the command's standard input, at most 16 KiB, where `{password}` is the lab password: a file's text for `cat > file`, or a password a command asks for. With `or_skip`, a command that does not pass skips the test with that reason, not fails it (see [Tests for one kind of machine](#tests-for-one-kind-of-machine)). | ssh |
 | `bench = "<command>"` | `rows` (required), `limit` (default 1.00), `root` | Runs a benchmark program over SSH and holds each of its `rows` to the same row on the machine's Linux twin: passes when Dukovo takes at most `limit` times Linux's time per operation (see [Performance tests](#performance-tests)). | ssh, linux |
+| `measure = "<command>"` | `root` | Runs a benchmark program over SSH after the machine's Linux twin has measured, and keeps every `BENCH` row it prints in the step's note. Passes when the program exits 0 and printed at least one row; it never holds a row to Linux's (see [Measuring without a bar](#measuring-without-a-bar)). | ssh, linux |
 | `attack = "<command>"` | `exit` (default 0), `expect`, `expect_not`, `root` | Runs the command on the attacker, a second machine on a private network only it and the machine under test share, and holds its output as `run` does. `{target}` in the command, `expect` or `expect_not` becomes the machine's address on that network. See [Attack tests](#attack-tests-the-security-range). | attack |
 | `host = "<command>"` | `exit` (default 0), `expect`, `expect_not`, `root`, `input`, or `background` and `ready` | Runs the command on the lab PC, in a folder of the test's own, and holds it as `run` does; with `background = true`, starts a server there that runs until the test ends, waiting until its output holds `ready` when given. See [The lab PC as a peer](#the-lab-pc-as-a-peer). | peer |
 | `browser = "<script>"` | `engines`, `port` | Opens the page the machine serves in real browsers on the lab PC, one engine after another, and runs `script`, a `.mjs` file in the test's folder, against it. Passes when the script ends in every engine that runs; an engine the lab PC does not have, or cannot start, is skipped. See [Browser tests](#browser-tests). | peer |
@@ -185,7 +186,7 @@ stall = "off"            # this one never stalls
 `stall` goes only with `run` and `serial`. These steps never stall, as
 they are quiet by design or watch something else: `wait` (a time, `"ready"` or
 `"off"`), a boot (a fresh boot, the install stick or DVD, the Linux twin),
-`bench`, `power`, `link`, the media steps, `keys`, `type`, `point`,
+`bench`, `measure`, `power`, `link`, the media steps, `keys`, `type`, `point`,
 `click`, the steps that read the screen, a step a person does, and the
 steps that run on the lab PC or the attacker (`host`, `attack`,
 `browser`). The command that grows the root, sets the clock and checks the
@@ -194,8 +195,8 @@ machine's health after a fresh boot is not a step, and never stalls.
 ## Running as root
 
 Root never signs in over SSH, and elevate always asks for a password, so
-a `run` or `bench` step with `root = true` runs its command as `elevate -S <command>` and
-gives elevate the lab password on its standard input (ADR 0408 in
+a `run`, `bench` or `measure` step with `root = true` runs its command as
+`elevate -S <command>` and gives elevate the lab password on its standard input (ADR 0408 in
 Dukovo's repository). `dukovo-lab key` makes the password beside the lab
 key, `~/.config/dukovo-lab/lab_password`, and `ob image --lab` puts its
 hash in the image. The password never leaves the lab PC: anything a
@@ -374,6 +375,33 @@ rows = ["posix_fork_wait", "posix_fork_exec_wait"]
   added.
 - A run without a kit (no `--linux`) skips tests with bench steps and
   says why. Machines with no Linux twin (`linux = "none"`) skip them too.
+
+### Measuring without a bar
+
+A `measure` step runs a benchmark program as a `bench` step does, with the
+same twin, kit and rules for a machine that is its own twin, but holds no
+row to Linux's. It is for a result that is published whole rather than
+judged by the lab.
+
+```toml
+[[step]]
+measure = "/system/tests/posix/bench --network"
+```
+
+- It takes `root` and nothing else: `rows` and `limit` go only with
+  `bench`.
+- It passes when the program exits 0 and printed at least one `BENCH` row.
+  A program that exits otherwise, or is still running at the test's time
+  limit, fails the step, and so does one that prints no row. How slow a
+  row is never fails it.
+- The step's note holds every `BENCH` and `BENCHCOUNT` line the program
+  printed, under "Dukovo printed:". When both systems printed a
+  `cpu_cycle` row, the note's first line is the clock line, `clock:
+  Dukovo 3.19 GHz, Linux 3.19 GHz`. Clocks that differ do not fail the
+  step: whatever reads the bundle decides what they mean.
+- Like a `bench` step, it is skipped without a kit, on a machine with no
+  Linux twin, and on QEMU without KVM, where the note still keeps the
+  rows.
 
 ## Attack tests (the security range)
 

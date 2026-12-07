@@ -221,6 +221,7 @@ mod tests {
                 cmdline: "console=ttyS0".into(),
                 done: "done".into(),
                 time: std::time::Duration::ZERO,
+                about: None,
             }
         };
         let one = kit_id(&kit(b"a")).unwrap();

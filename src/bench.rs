@@ -29,7 +29,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::units::parse_duration;
 
@@ -57,6 +57,33 @@ pub struct Kit {
     /// on the test's clock but are the kit's time, not the test's. Zero
     /// when the kit says nothing.
     pub time: Duration,
+    /// What the kit is made of, for a result that says which Linux it was
+    /// measured against. Only a kit built from a pinned distribution
+    /// kernel has it.
+    pub about: Option<KitAbout>,
+}
+
+/// What a kit's Linux is: the distribution and kernel it was built from,
+/// and the packages the kernel and its modules came out of.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KitAbout {
+    /// The distribution and its release, such as `Ubuntu 26.04 LTS`.
+    pub distribution: String,
+    /// The kernel's release, as `uname -r` gives it.
+    pub kernel: String,
+    /// The packages, by file name, with the SHA-256 of each file.
+    pub packages: Vec<KitPackage>,
+}
+
+/// A package a kit's kernel was taken from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KitPackage {
+    /// The package file's name.
+    pub name: String,
+    /// The SHA-256 of the file, in 64 lowercase hexadecimal digits.
+    pub sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +95,7 @@ struct KitFile {
     cmdline: String,
     done: String,
     time: Option<String>,
+    about: Option<KitAbout>,
 }
 
 impl Kit {
@@ -109,6 +137,7 @@ impl Kit {
             cmdline: file.cmdline,
             done: file.done,
             time,
+            about: file.about,
         };
         if !kit.cmdline.contains("console=ttyS0") {
             return Err(format!(
@@ -119,8 +148,36 @@ impl Kit {
         if kit.done.trim().is_empty() {
             return Err(format!("{}: done needs the text Linux prints at the end", path.display()));
         }
+        if let Some(about) = &kit.about {
+            check_about(about).map_err(|why| format!("{}: about: {why}", path.display()))?;
+        }
         Ok(kit)
     }
+}
+
+/// Catches an `[about]` table that names no Linux: a result built on it
+/// would say nothing a reader could check.
+fn check_about(about: &KitAbout) -> Result<(), String> {
+    if about.distribution.trim().is_empty() || about.kernel.trim().is_empty() {
+        return Err("distribution and kernel need the text uname and the distribution give".into());
+    }
+    if about.packages.is_empty() {
+        return Err("packages needs at least one package the kernel came out of".into());
+    }
+    for package in &about.packages {
+        if package.name.trim().is_empty() {
+            return Err("every package needs its file name".into());
+        }
+        let hex = package.sha256.len() == 64
+            && package.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex {
+            return Err(format!(
+                "the sha256 of {} is 64 lowercase hexadecimal digits",
+                package.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The rows in a benchmark program's output, by name: nanoseconds per
@@ -128,8 +185,19 @@ impl Kit {
 /// across runs. Lines of anything else are left alone.
 pub fn parse(text: &str) -> BTreeMap<String, f64> {
     let mut rows = BTreeMap::new();
-    for line in text.lines() {
-        let Some(fields) = line.split_once("BENCH ").map(|(_, fields)| fields) else { continue };
+    for (name, ns) in rows_of(text) {
+        let best = rows.entry(name.to_string()).or_insert(ns);
+        *best = best.min(ns);
+    }
+    rows
+}
+
+/// Each row line of a benchmark program's output, in order, as its name
+/// and its nanoseconds per operation. A line that gives no name, or no
+/// time above 0, is left out, as is every other line.
+pub fn rows_of(text: &str) -> impl Iterator<Item = (&str, f64)> {
+    text.lines().filter_map(|line| {
+        let (_, fields) = line.split_once("BENCH ")?;
         let (mut name, mut ns) = (None, None);
         for field in fields.split_whitespace() {
             match field.split_once('=') {
@@ -141,12 +209,8 @@ pub fn parse(text: &str) -> BTreeMap<String, f64> {
                 _ => {}
             }
         }
-        if let (Some(name), Some(ns)) = (name, ns) {
-            let best = rows.entry(name.to_string()).or_insert(ns);
-            *best = best.min(ns);
-        }
-    }
-    rows
+        Some((name?, ns?))
+    })
 }
 
 /// One row held to Linux's.
@@ -244,6 +308,44 @@ pub fn printed(text: &str) -> String {
     let lines: Vec<&str> =
         text.lines().map(str::trim).filter(|line| line.starts_with("BENCH")).collect();
     format!("Dukovo printed:\n{}", lines.join("\n"))
+}
+
+/// Whether a benchmark program ran to its end: `Err` says why not, in the
+/// first line of a finding. The program's own last word (its error,
+/// usually) goes in it, so each way of breaking is a finding of its own.
+pub fn exited_cleanly(output: &crate::ssh::Output) -> Result<(), String> {
+    match output.status {
+        None => Err("it was still running at the test's time limit".into()),
+        Some(0) => Ok(()),
+        Some(status) => {
+            let said = output
+                .text
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("BENCH"))
+                .unwrap_or("nothing");
+            Err(format!("the benchmark program exited with status {status}: {said}"))
+        }
+    }
+}
+
+/// The note of a `measure` step, or why the step fails: the program must
+/// exit 0 and print at least one row. The note is every `BENCH` line it
+/// printed, under the clock line when both systems printed `cpu_cycle`.
+/// Speed never fails it, and neither does a clock that differs: whoever
+/// publishes the result decides what a different clock means for it.
+pub fn kept(output: &crate::ssh::Output, linux: &BTreeMap<String, f64>) -> Result<String, String> {
+    exited_cleanly(output)?;
+    let dukovo = parse(&output.text);
+    if dukovo.is_empty() {
+        return Err("the benchmark program printed no BENCH row".into());
+    }
+    let printed = printed(&output.text);
+    Ok(match clocks(&dukovo, linux) {
+        Some(clocks) => format!("{}\n{printed}", clocks.line()),
+        None => printed,
+    })
 }
 
 /// The rows as a table for the log, a finding and the runner page.
@@ -377,6 +479,40 @@ mod tests {
         );
     }
 
+    fn output(status: Option<i32>, text: &str) -> crate::ssh::Output {
+        crate::ssh::Output { status, text: text.into() }
+    }
+
+    #[test]
+    fn a_measure_step_keeps_every_row_with_the_clock_line_first() {
+        let linux = parse("BENCH name=cpu_cycle ns=0.3135 iterations=1\n");
+        let text =
+            "BENCH name=pipe ns=900 iterations=10\nBENCH name=cpu_cycle ns=0.3 iterations=1\n";
+        // Dukovo is slower than Linux in every row and its clock is 4% off:
+        // neither fails the step.
+        let note = kept(&output(Some(0), text), &linux).unwrap();
+        assert_eq!(
+            note,
+            "clock: Dukovo 3.33 GHz, Linux 3.19 GHz\nDukovo printed:\n\
+             BENCH name=pipe ns=900 iterations=10\nBENCH name=cpu_cycle ns=0.3 iterations=1"
+        );
+        let none = BTreeMap::new();
+        let note = kept(&output(Some(0), "BENCH name=pipe ns=900 iterations=10\n"), &none);
+        assert_eq!(note.unwrap(), "Dukovo printed:\nBENCH name=pipe ns=900 iterations=10");
+    }
+
+    #[test]
+    fn a_measure_step_fails_without_a_row_or_a_clean_exit() {
+        let linux = BTreeMap::new();
+        let row = "BENCH name=pipe ns=900 iterations=10\n";
+        let why = kept(&output(Some(0), "starting\nbye\n"), &linux).unwrap_err();
+        assert_eq!(why, "the benchmark program printed no BENCH row");
+        let why = kept(&output(Some(3), &format!("{row}out of memory\n")), &linux).unwrap_err();
+        assert_eq!(why, "the benchmark program exited with status 3: out of memory");
+        let why = kept(&output(None, row), &linux).unwrap_err();
+        assert_eq!(why, "it was still running at the test's time limit");
+    }
+
     #[test]
     fn a_kit_is_its_file_and_the_two_files_beside_it() {
         let dir = crate::testing::TempDir::new("kit");
@@ -400,6 +536,62 @@ mod tests {
             assert!(Kit::read(dir.path()).is_err(), "{bad}");
         }
         assert!(Kit::read(&dir.path().join("nowhere")).is_err());
+    }
+
+    #[test]
+    fn a_kit_may_say_what_its_linux_is_made_of() {
+        let dir = crate::testing::TempDir::new("kit-about");
+        dir.write("vmlinuz", "kernel");
+        dir.write("initramfs.img", "initrd");
+        let sha = "ab".repeat(32);
+        let about = format!(
+            "[about]\ndistribution = \"Ubuntu 26.04 LTS\"\nkernel = \"7.0.0-48-generic\"\n\
+             packages = [\n  {{ name = \"linux-image-7.0.0-48-generic_7.0.0-48.48_amd64.deb\", \
+             sha256 = \"{sha}\" }},\n]\n"
+        );
+        let kit = |extra: &str| {
+            dir.write(
+                KIT_FILE,
+                &format!(
+                    "kernel = \"vmlinuz\"\ninitrd = \"initramfs.img\"\n\
+                     cmdline = \"console=ttyS0\"\ndone = \"done\"\n{extra}"
+                ),
+            );
+            Kit::read(dir.path())
+        };
+        assert_eq!(kit("").unwrap().about, None);
+        let about_of = kit(&about).unwrap().about.unwrap();
+        assert_eq!(about_of.distribution, "Ubuntu 26.04 LTS");
+        assert_eq!(about_of.kernel, "7.0.0-48-generic");
+        assert_eq!(
+            about_of.packages,
+            [KitPackage {
+                name: "linux-image-7.0.0-48-generic_7.0.0-48.48_amd64.deb".into(),
+                sha256: sha.clone(),
+            }]
+        );
+
+        for (bad, complaint) in [
+            (about.replace(&sha, &"AB".repeat(32)), "64 lowercase hexadecimal digits"),
+            (about.replace(&sha, &"ab".repeat(31)), "64 lowercase hexadecimal digits"),
+            (about.replace(&sha, &"xy".repeat(32)), "64 lowercase hexadecimal digits"),
+            (
+                about.replace("distribution = \"Ubuntu 26.04 LTS\"", "distribution = \" \""),
+                "need the text",
+            ),
+            (about.replace("7.0.0-48-generic\"\npackages", "\"\npackages"), "need the text"),
+            (
+                "[about]\ndistribution = \"Ubuntu\"\nkernel = \"7.0\"\npackages = []\n".into(),
+                "at least one package",
+            ),
+            ("[about]\ndistribution = \"Ubuntu\"\nkernel = \"7.0\"\n".into(), "missing field"),
+            (format!("{about}\n[about.more]\nx = 1\n"), "about"),
+            (about.replace("[about]", "[about]\nmaker = \"x\""), "unknown field"),
+            (about.replace("{ name", "{ other = 1, name"), "unknown field"),
+        ] {
+            let err = kit(&bad).unwrap_err();
+            assert!(err.contains(complaint), "{bad}: {err}");
+        }
     }
 
     #[test]

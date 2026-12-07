@@ -36,6 +36,7 @@ mod netlog;
 mod notify;
 mod output;
 mod peer;
+mod perf;
 mod png;
 mod qmp;
 mod redfish;
@@ -126,6 +127,10 @@ Commands:
                    --share <address> also serves it read only on a phone
   notify --test    Sends a test notice to the ntfy topic in notify.toml
   key              Makes the lab key, once, and prints its public key's path
+  perf export --machine <name> --build <text> --out <file>
+                   Writes the machine's result file for dukovo.org's
+                   performance page from every run of performance/public
+                   with that build
   help             This text
 
 Options:
@@ -193,6 +198,8 @@ Options for other commands:
                    to the class the lab works out
   --results <dir>  send: the lab-results clone (default: lab-results in
                    the store)
+  --out <file>     perf export: where the result file goes
+  --runs <n>       perf export: the fewest runs to keep (default 5)
 
 Options for schedule save (and --machine, --preset, --all as for run):
   --at <HH:MM>     The time it runs, 24-hour, in the lab's zone
@@ -278,6 +285,10 @@ struct Arguments {
     run: Option<String>,
     /// send: the lab-results clone.
     results: Option<PathBuf>,
+    /// perf export: where the result file goes.
+    out: Option<PathBuf>,
+    /// perf export: the fewest runs to keep.
+    runs: Option<usize>,
     note: Option<String>,
     not_a_bug: bool,
     reopen: bool,
@@ -351,6 +362,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, Error> {
             "--limit" => arguments.limit = Some(number(&value("--limit")?, "--limit")?),
             "--run" => arguments.run = Some(value("--run")?),
             "--results" => arguments.results = Some(value("--results")?.into()),
+            "--out" => arguments.out = Some(value("--out")?.into()),
+            "--runs" => arguments.runs = Some(number(&value("--runs")?, "--runs")?),
             "--note" => arguments.note = Some(value("--note")?),
             "--class" => arguments.class = Some(value("--class")?),
             "--at" => arguments.at = Some(value("--at")?),
@@ -420,6 +433,7 @@ fn dispatch(arguments: &Arguments) -> Result<u8, Error> {
         Some("ui") => ui::serve(arguments),
         Some("notify") => notify::command(arguments),
         Some("key") => make_key(arguments),
+        Some("perf") => perf_command(arguments),
         Some(other) => Err(Error::Usage(format!("no command \"{other}\"; see `dukovo-lab help`"))),
     }
 }
@@ -761,6 +775,9 @@ fn list_machines(arguments: &Arguments) -> Result<u8, Error> {
         if machine.secure_boot {
             println!("  secure boot: yes (docs/machine-files.md says what that means here)");
         }
+        if let Some(public) = &machine.public {
+            println!("  public: {}", public.line());
+        }
         if let Some(pool) = &machine.pool {
             let spare = if machine.spare { ", a spare a run on the pool leaves out" } else { "" };
             println!("  pool: {pool}{spare}");
@@ -840,6 +857,9 @@ fn check_machines(arguments: &Arguments, names: &[String]) -> Result<u8, Error> 
                 continue;
             }
             println!("{}: {}", machine.name, machine.about);
+            if let Some(public) = &machine.public {
+                println!("  public: {}", public.line());
+            }
             print_checks(checks);
         }
         println!("lab PC: the programs the tests run on it");
@@ -1121,7 +1141,9 @@ fn refuse_commands_without_key(
     with_person: bool,
 ) -> Result<(), Error> {
     let needs_key = tests.iter().find(|test| {
-        test.steps.iter().any(|step| matches!(step, Step::Run(_) | Step::Bench(_)))
+        test.steps
+            .iter()
+            .any(|step| matches!(step, Step::Run(_) | Step::Bench(_) | Step::Measure(_)))
             && machines.iter().any(|machine| match test.fit(machine) {
                 Fit::Runs => true,
                 Fit::NeedsPerson(_) => with_person,
@@ -1438,6 +1460,39 @@ fn list_runs(arguments: &Arguments) -> Result<u8, Error> {
 }
 
 /// `findings`: the findings, one finding, or a change to one.
+/// `perf export`: a machine's result file for dukovo.org (perf.rs).
+fn perf_command(arguments: &Arguments) -> Result<u8, Error> {
+    if arguments.names.as_slice() != ["export"] {
+        return Err(Error::Usage(
+            "perf takes export: `dukovo-lab perf export --machine <name> --build <text> --out <file>`"
+                .into(),
+        ));
+    }
+    let (Some(machine), Some(build), Some(out)) =
+        (&arguments.machine, &arguments.build, &arguments.out)
+    else {
+        return Err(Error::Usage("perf export needs --machine, --build and --out".into()));
+    };
+    let least = arguments.runs.unwrap_or(perf::LEAST_RUNS);
+    if least == 0 {
+        return Err(Error::Usage("--runs takes a number of runs from 1".into()));
+    }
+    let text = perf::export_command(
+        &arguments.load_machines()?,
+        &arguments.store_dir()?,
+        machine,
+        build,
+        least,
+        out,
+    )?;
+    if arguments.json {
+        println!("{}", text.trim_end());
+    } else {
+        println!("wrote {}", out.display());
+    }
+    Ok(0)
+}
+
 fn show_findings(arguments: &Arguments) -> Result<u8, Error> {
     let store = arguments.store_dir()?;
     if arguments.not_a_bug && arguments.reopen {
@@ -1679,5 +1734,23 @@ mod tests {
         assert!(arguments.json);
         assert!(matches!(parse_line("run --machine"), Err(Error::Usage(_))));
         assert!(matches!(parse_line("run --fast"), Err(Error::Usage(_))));
+    }
+
+    #[test]
+    fn perf_export_needs_its_machine_build_and_file() {
+        let arguments =
+            parse_line("perf export --machine optiplex-1 --build 1.0.0 --out a.json --runs 7")
+                .unwrap();
+        assert_eq!(arguments.names, ["export"]);
+        assert_eq!(arguments.out.as_deref(), Some(Path::new("a.json")));
+        assert_eq!(arguments.runs, Some(7));
+        let refused = |line: &str, says: &str| {
+            let err = perf_command(&parse_line(line).unwrap()).unwrap_err();
+            assert!(matches!(&err, Error::Usage(why) if why.contains(says)), "{line}: {err:?}");
+        };
+        refused("perf", "perf takes export");
+        refused("perf export --machine optiplex-1 --out a.json", "needs --machine, --build");
+        refused("perf export --machine m --build b --out a.json --runs 0", "from 1");
+        assert!(matches!(parse_line("perf export --runs many"), Err(Error::Usage(_))));
     }
 }

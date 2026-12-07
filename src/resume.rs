@@ -210,6 +210,7 @@ mod tests {
             schedule: None,
             resumes: None,
             options: None,
+            linux_kit: None,
             summary: None,
             stopped: false,
         };
