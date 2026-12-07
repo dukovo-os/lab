@@ -436,6 +436,7 @@ mod tests {
             stopped: false,
             resumes: None,
             options: None,
+            linux_kit: None,
         };
         let bundle = Bundle::create(store, record).unwrap();
         bundle.write_results(results).unwrap();

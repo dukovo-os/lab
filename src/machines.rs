@@ -613,6 +613,31 @@ fn default_on_watts() -> f64 {
 /// unless its file names another.
 pub const DEFAULT_READY: &str = "Boot complete.";
 
+/// The classes of machine the published performance page names.
+pub const PUBLIC_CLASSES: [&str; 5] = ["vm", "desktop", "workstation", "server", "laptop"];
+
+/// What the published performance page may say about a machine: the only
+/// facts of the machine that leave the lab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Public {
+    /// The only name the page gives the machine, such as "Office desktop".
+    pub label: String,
+    /// One of [`PUBLIC_CLASSES`].
+    pub class: String,
+    /// The CPU's model, as its maker names it.
+    pub cpu: String,
+    /// The memory, a whole number and GiB, such as "16 GiB".
+    pub memory: String,
+}
+
+impl Public {
+    /// The machine as `machines` shows what the page says of it.
+    pub fn line(&self) -> String {
+        format!("{} ({}), {}, {}", self.label, self.class, self.cpu, self.memory)
+    }
+}
+
 /// One machine.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Machine {
@@ -655,6 +680,10 @@ pub struct Machine {
     /// For a server with a BMC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redfish: Option<RedfishSettings>,
+    /// What the published performance page says of the machine; none for a
+    /// machine that is not published.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public: Option<Public>,
 }
 
 impl Machine {
@@ -680,6 +709,7 @@ impl Machine {
             amt: None,
             plug: None,
             redfish: None,
+            public: None,
         }
     }
 }
@@ -796,6 +826,7 @@ struct MachineFile {
     amt: Option<AmtSettings>,
     plug: Option<PlugSettings>,
     redfish: Option<RedfishSettings>,
+    public: Option<Public>,
 }
 
 /// Reads every machine file in `dir`, and adds the built-in `qemu` unless
@@ -1018,6 +1049,9 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
     if let Some(settings) = &redfish {
         check_redfish(settings).map_err(bad)?;
     }
+    if let Some(public) = &file.public {
+        check_public(public, &name).map_err(bad)?;
+    }
     Ok(Machine {
         name,
         about: file.about,
@@ -1033,7 +1067,47 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
         amt,
         plug,
         redfish,
+        public: file.public,
     })
+}
+
+/// Catches a `[public]` table the page would refuse, or one that would give
+/// the machine away: the page names a machine by its label alone, so the
+/// label may not hold the machine's own name.
+fn check_public(public: &Public, name: &str) -> Result<(), String> {
+    let label = &public.label;
+    let label_chars = label.chars().count();
+    if !(3..=40).contains(&label_chars)
+        || label != label.trim()
+        || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-')
+    {
+        return Err("public.label must be 3 to 40 characters: letters, digits, spaces and -, \
+                    with no space at either end"
+            .into());
+    }
+    if label.to_lowercase().contains(&name.to_lowercase()) {
+        return Err(format!(
+            "public.label must not hold the machine's name, {name}: the page gives the machine \
+             no name but its label"
+        ));
+    }
+    if !PUBLIC_CLASSES.contains(&public.class.as_str()) {
+        return Err(format!("public.class must be one of {}", PUBLIC_CLASSES.join(", ")));
+    }
+    if !(3..=80).contains(&public.cpu.len())
+        || !public.cpu.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+    {
+        return Err("public.cpu must be 3 to 80 printable ASCII characters, the CPU's model as \
+                    its maker names it"
+            .into());
+    }
+    let whole_gib = public.memory.strip_suffix(" GiB").is_some_and(|number| {
+        !number.starts_with('0') && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+    });
+    if !whole_gib {
+        return Err("public.memory must be a whole number and GiB, such as \"16 GiB\"".into());
+    }
+    Ok(())
 }
 
 /// Catches settings QEMU would refuse only once a run has started.
@@ -1425,6 +1499,95 @@ mod tests {
             let who = if control == Control::Amt { Who::None } else { Who::Driver };
             assert_eq!(machines[0].who(control), who, "{control}");
         }
+    }
+
+    #[test]
+    fn a_public_table_says_what_the_page_may_name_the_machine() {
+        let dir = TempDir::new("machines-public");
+        let table = "[public]\nlabel = \"Office desktop\"\nclass = \"desktop\"\n\
+                     cpu = \"Intel Core i5-6500\"\nmemory = \"16 GiB\"\n";
+        dir.write("optiplex-3.toml", &format!("about = \"x\"\ndriver = \"qemu\"\n{table}"));
+        dir.write("plain.toml", "about = \"x\"\ndriver = \"qemu\"\n");
+        let machines = load(dir.path()).unwrap();
+        let find = |name: &str| machines.iter().find(|machine| machine.name == name).unwrap();
+        assert_eq!(find("plain").public, None);
+        let public = find("optiplex-3").public.as_ref().unwrap();
+        assert_eq!(public.label, "Office desktop");
+        assert_eq!(public.class, "desktop");
+        assert_eq!(public.line(), "Office desktop (desktop), Intel Core i5-6500, 16 GiB");
+        let json = serde_json::to_value(find("optiplex-3")).unwrap();
+        assert_eq!(json["public"]["class"], "desktop");
+        assert!(serde_json::to_value(find("plain")).unwrap().get("public").is_none());
+    }
+
+    #[test]
+    fn a_public_table_needs_all_four_keys_and_refuses_what_it_does_not_know() {
+        let dir = TempDir::new("machines-public-keys");
+        let full = "label = \"Office desktop\"\nclass = \"desktop\"\n\
+                    cpu = \"Intel Core i5-6500\"\nmemory = \"16 GiB\"\n";
+        let head = "about = \"x\"\ndriver = \"qemu\"\n[public]\n";
+        for key in ["label", "class", "cpu", "memory"] {
+            let without: Vec<&str> = full.lines().filter(|line| !line.starts_with(key)).collect();
+            dir.write("m.toml", &format!("{head}{}\n", without.join("\n")));
+            let err = load_error(&dir);
+            assert!(err.contains(&format!("missing field `{key}`")), "{key}: {err}");
+        }
+        dir.write("m.toml", &format!("{head}{full}serial = \"1\"\n"));
+        assert!(load_error(&dir).contains("unknown field"));
+    }
+
+    #[test]
+    fn bad_public_settings_say_what_is_wrong() {
+        let dir = TempDir::new("machines-public-bad");
+        let with = |key: &str, value: &str| {
+            let mut pairs = [
+                ("label", "Office desktop"),
+                ("class", "desktop"),
+                ("cpu", "Intel Core i5-6500"),
+                ("memory", "16 GiB"),
+            ];
+            pairs.iter_mut().filter(|pair| pair.0 == key).for_each(|pair| pair.1 = value);
+            let table: Vec<String> =
+                pairs.iter().map(|(key, value)| format!("{key} = \"{value}\"")).collect();
+            format!("about = \"x\"\ndriver = \"qemu\"\n[public]\n{}\n", table.join("\n"))
+        };
+        let long = "x".repeat(41);
+        let long_cpu = "x".repeat(81);
+        let label = "public.label must be 3 to 40";
+        let memory = "public.memory must be a whole number and GiB";
+        let cpu = "public.cpu must be 3 to 80";
+        for (key, value, message) in [
+            ("label", "ab", label),
+            ("label", long.as_str(), label),
+            ("label", "Office_desktop", label),
+            ("label", "Office desktop!", label),
+            ("label", "Bureau d\u{e9}sk", label),
+            ("label", " Office", label),
+            ("label", "Desk in OPTIPLEX-3 row", "public.label must not hold the machine's name"),
+            (
+                "class",
+                "tablet",
+                "public.class must be one of vm, desktop, workstation, server, laptop",
+            ),
+            ("class", "Desktop", "public.class must be one of"),
+            ("cpu", "i5", cpu),
+            ("cpu", long_cpu.as_str(), cpu),
+            ("cpu", "Intel Core \u{2122}", cpu),
+            ("memory", "16GiB", memory),
+            ("memory", "0 GiB", memory),
+            ("memory", "016 GiB", memory),
+            ("memory", "1.5 GiB", memory),
+            ("memory", "16 GB", memory),
+            ("memory", " GiB", memory),
+        ] {
+            dir.write("optiplex-3.toml", &with(key, value));
+            let err = load_error(&dir);
+            assert!(err.contains(message), "{key} = {value:?}: {err}");
+        }
+        dir.write("optiplex-3.toml", &with("label", "Desk 3"));
+        assert!(load(dir.path()).is_ok());
+        dir.write("optiplex-3.toml", &with("memory", "9 GiB"));
+        assert!(load(dir.path()).is_ok());
     }
 
     #[test]

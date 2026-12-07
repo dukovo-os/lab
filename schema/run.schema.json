@@ -62,6 +62,43 @@
         "ob": { "type": "string" }
       }
     },
+    "linux_kit": {
+      "description": "The Linux kit the run was given (--linux), recorded when the run started; left out of runs without one and of runs from before it was recorded.",
+      "type": "object",
+      "required": ["id", "about"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "description": "The SHA-256 of the kit's kernel and then its initramfs, in hexadecimal.", "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "about": {
+          "description": "The kit's [about] table; null when the kit has none.",
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["distribution", "kernel", "packages"],
+              "additionalProperties": false,
+              "properties": {
+                "distribution": { "type": "string", "minLength": 1 },
+                "kernel": { "description": "As uname -r gives it.", "type": "string", "minLength": 1 },
+                "packages": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "required": ["name", "sha256"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "name": { "type": "string", "minLength": 1 },
+                      "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
     "stopped": { "description": "Whether dukovo-lab stop cut the run short.", "type": "boolean" },
     "summary": {
       "description": "Counts of results, once the run has ended.",

@@ -43,6 +43,7 @@ is the same with an HDMI capture stick, a CH9329 cable and a serial cable.
 | `spare` | no | `true` keeps the machine out of a run on its pool, which uses it to run failed tests again (below). Needs `pool`. |
 | `secure_boot` | no | `true` for a machine that tests Secure Boot (below). Default `false`. |
 | `ready` | no | The serial console line that says the machine has booted. Default `Boot complete.` |
+| `[public]` | no | What the published performance page says about the machine (below). |
 | `[controls]` | no | Who does each control (below). |
 | `[qemu]` | no | A QEMU machine's hardware (below). |
 | `[amt]` | for `amt` | How the lab reaches a real machine and boots it (below). |
@@ -205,6 +206,33 @@ depends on the driver:
 
 `dukovo-lab machines` says which machines have it, and `machines check`
 checks a real one's signed files.
+
+## Public label
+
+A machine whose results are published on dukovo.org has a `[public]`
+table. All four keys are required when the table is there:
+
+```toml
+[public]
+label = "Office desktop"      # what dukovo.org names the machine by
+class = "desktop"             # vm, desktop, workstation, server, laptop
+cpu = "Intel Core i5-6500"    # the CPU's model, as its maker names it
+memory = "16 GiB"             # a whole number and GiB
+```
+
+| Key | Holds |
+| --- | --- |
+| `label` | 3 to 40 characters: letters, digits, spaces and `-`, with no space at either end. It may not contain the machine's name, in any case. |
+| `class` | One of `vm`, `desktop`, `workstation`, `server` or `laptop`. |
+| `cpu` | 3 to 80 printable ASCII characters. |
+| `memory` | A whole number above 0 and ` GiB`, such as `16 GiB`. |
+
+The label is the only name dukovo.org gives the machine. It is never a
+maker, a model, a host name or a serial number, so a reader of the page
+cannot tell which machine in the lab it is. The lab refuses a label that
+holds the machine's own name when the machine files are read.
+`dukovo-lab machines` and `machines check` show the table as `public:
+Office desktop (desktop), Intel Core i5-6500, 16 GiB`.
 
 ## AMT settings
 

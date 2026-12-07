@@ -1013,6 +1013,51 @@ fn bench_steps_hold_dukovo_to_linux_measured_once_a_run() {
     assert_eq!(ended.summary, Summary { passed: 0, failed: 1, skipped: 3, errors: 1 });
 }
 
+#[test]
+fn a_run_given_a_kit_records_it_in_run_json_when_it_starts() {
+    let setting = setting_with(&[(
+        "performance/fork.toml",
+        "about = \"fork\"\ntime = \"1m\"\n[[step]]\nmeasure = \"bench\"\n",
+    )]);
+    let sha = "cd".repeat(32);
+    setting.dir.write("kit/vmlinuz", "kernel");
+    setting.dir.write("kit/initramfs.img", "initrd");
+    setting.dir.write(
+        "kit/kit.toml",
+        &format!(
+            "kernel = \"vmlinuz\"\ninitrd = \"initramfs.img\"\ncmdline = \"console=ttyS0\"\n\
+             done = \"linux-bench: done\"\n[about]\ndistribution = \"Ubuntu 26.04 LTS\"\n\
+             kernel = \"7.0.0-48-generic\"\npackages = [{{ name = \"k.deb\", sha256 = \"{sha}\" }}]\n"
+        ),
+    );
+    let kit = crate::bench::Kit::read(&setting.dir.path().join("kit")).unwrap();
+    let request = |linux| Request {
+        tests: setting.tests.iter().collect(),
+        machines: vec![&setting.qemu],
+        image: "dukovo.img".into(),
+        build: None,
+        store: setting.dir.path().join("store"),
+        key: Some(setting.dir.path().join("lab_ed25519")),
+        linux,
+        id: Some(crate::bundle::new_run_id(crate::clock::Utc::now())),
+        ..Request::default()
+    };
+    let read = |request: &Request| -> RunRecord {
+        let bundle = crate::store::bundle_dir(&request.store, request.id.as_deref().unwrap());
+        serde_json::from_str(&fs::read_to_string(bundle.join("run.json")).unwrap()).unwrap()
+    };
+    let given = request(Some(kit.clone()));
+    run(&given, &Reporter::silent(), &start_fake).unwrap();
+    let recorded = read(&given).linux_kit.unwrap();
+    assert_eq!(recorded.id, crate::twins::kit_id(&kit).unwrap());
+    assert_eq!(recorded.about, kit.about);
+    assert_eq!(recorded.about.unwrap().packages[0].sha256, sha);
+
+    let without = request(None);
+    run(&without, &Reporter::silent(), &start_fake).unwrap();
+    assert_eq!(read(&without).linux_kit, None);
+}
+
 /// A kit folder and a request to run `tests` with it on `machines`.
 fn bench_run(setting: &Setting, machines: Vec<&Machine>) -> (Done, Vec<ResultRecord>) {
     setting.dir.write("kit/vmlinuz", "kernel");
@@ -1090,6 +1135,60 @@ fn a_bench_step_notes_the_clock_and_what_the_program_printed() {
         ),
         "{results}"
     );
+}
+
+#[test]
+fn a_measure_step_keeps_the_rows_and_fails_only_without_any() {
+    let measure = |command: &str| {
+        format!("about = \"measure\"\ntime = \"1m\"\n[[step]]\nmeasure = \"{command}\"\n")
+    };
+    let setting = setting_with(&[
+        // Slower than Linux at pipes, and a clock 6% off: neither fails it.
+        ("performance/slow.toml", &measure("bench")),
+        ("performance/apart.toml", &measure("bench-clock-6")),
+        ("performance/broken.toml", &measure("bench-broken")),
+        ("performance/silent.toml", &measure("true")),
+    ]);
+    let (done, results) = bench_run(&setting, vec![&setting.qemu]);
+    let by_test = |test: &str| results.iter().find(|r| r.test == test).unwrap();
+    assert_eq!(by_test("performance/slow").result, Outcome::Pass);
+    assert_eq!(by_test("performance/apart").result, Outcome::Pass);
+    let broken = by_test("performance/broken");
+    assert_eq!(broken.result, Outcome::Fail);
+    assert!(
+        broken.reason.as_deref().unwrap().starts_with(
+            "step 1: the benchmark program exited with status 1: \
+             bench: listen failed: Permission denied\n"
+        ),
+        "{:?}",
+        broken.reason
+    );
+    let silent = by_test("performance/silent");
+    assert_eq!(silent.result, Outcome::Fail);
+    assert!(
+        silent
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("step 1: the benchmark program printed no BENCH row"),
+        "{:?}",
+        silent.reason
+    );
+    let results = fs::read_to_string(done.bundle.join("results.json")).unwrap();
+    assert!(
+        results.contains(
+            "clock: Dukovo 3.03 GHz, Linux 3.23 GHz\\nDukovo printed:\\n\
+             BENCH name=cpu_cycle ns=0.33 iterations=10\\nBENCH name=fork ns=90 iterations=10"
+        ),
+        "{results}"
+    );
+    // Under an emulator the rows are kept in the note but the step is skipped.
+    let mut emulated = setting.qemu.clone();
+    emulated.name = "emulated".into();
+    let (_, results) = bench_run(&setting, vec![&emulated]);
+    let slow = results.iter().find(|r| r.test == "performance/slow").unwrap();
+    assert_eq!(slow.result, Outcome::Skip);
+    assert!(slow.reason.as_deref().unwrap().contains("QEMU's emulator"), "{:?}", slow.reason);
 }
 
 #[test]

@@ -43,8 +43,8 @@ use crate::Error;
 use crate::bench::{self, Kit, Row};
 use crate::browser;
 use crate::bundle::{
-    Bundle, MachineRecord, Outcome, PoolRecord, Rerun, ResultRecord, RunOptions, RunRecord, SCHEMA,
-    StepRecord, Summary, new_run_id,
+    Bundle, LinuxKitRecord, MachineRecord, Outcome, PoolRecord, Rerun, ResultRecord, RunOptions,
+    RunRecord, SCHEMA, StepRecord, Summary, new_run_id,
 };
 use crate::clock::Utc;
 use crate::driver::{ATTACKER_ON_SEGMENT, Driver, SEGMENT_PREFIX_LENGTH, Setup, TARGET_ON_SEGMENT};
@@ -61,7 +61,7 @@ use crate::ssh;
 use crate::stop::Stop;
 use crate::store::Running;
 use crate::suite::{
-    AttackerKind, Bench, Boot, Browser, Command, Engine, Fit, PASSWORD_TOKEN, PowerAction,
+    AttackerKind, Bench, Boot, Browser, Command, Engine, Fit, Measure, PASSWORD_TOKEN, PowerAction,
     SAVED_PREFIX, Serve, Step, TARGET_TOKEN, Test, saved_names,
 };
 use crate::twins;
@@ -342,6 +342,7 @@ pub fn run(
         .collect();
     let names: Vec<&str> = every.iter().map(|machine| machine.name.as_str()).collect();
     let running = Running::start(&request.store, &id, &names)?;
+    let linux_id = request.linux.as_ref().and_then(|kit| twins::kit_id(kit).ok());
     let record = RunRecord {
         schema: SCHEMA,
         id: id.clone(),
@@ -380,6 +381,13 @@ pub fn run(
             dvd: given(request.dvd.as_deref()),
             ob: given(request.ob.as_deref()),
         }),
+        // A kit whose files cannot be read has no identity to record: the
+        // twin's boot says why it cannot be used.
+        linux_kit: request
+            .linux
+            .as_ref()
+            .zip(linux_id.as_ref())
+            .map(|(kit, id)| LinuxKitRecord { id: id.clone(), about: kit.about.clone() }),
         summary: None,
         stopped: false,
     };
@@ -403,7 +411,6 @@ pub fn run(
     let stop = Stop::default();
     let finished = AtomicBool::new(false);
     let measuring = Mutex::new(());
-    let linux_id = request.linux.as_ref().and_then(|kit| twins::kit_id(kit).ok());
     let shared = Shared {
         run_id: &id,
         bundle: &bundle,
@@ -1147,8 +1154,8 @@ impl<'a> Worker<'a> {
         // A machine that is its own twin boots Linux before the test's boot,
         // so the steps before the bench step (a profile they set) run on
         // the boot the bench uses, and the bench step has no boot to end.
-        let measures_twin =
-            self.linux.is_none() && test.steps.iter().any(|step| matches!(step, Step::Bench(_)));
+        let measures_twin = self.linux.is_none()
+            && test.steps.iter().any(|step| matches!(step, Step::Bench(_) | Step::Measure(_)));
         let twin_kit = self.shared.linux.filter(|_| measures_twin && self.driver.twin_ends_boot());
         let twin_first = twin_kit.is_some();
         let fresh = !installs
@@ -1221,7 +1228,7 @@ impl<'a> Worker<'a> {
             }
             // The lab PC does its side of these, so they are slow when it
             // is busy.
-            let times_matter = matches!(step, Step::Bench(_) | Step::Browser(_));
+            let times_matter = matches!(step, Step::Bench(_) | Step::Measure(_) | Step::Browser(_));
             let left_out = test.optional_steps.contains(&index).then(|| self.left_out(step));
             let (record, outcome) = self.timed(test, &step.describe(), times_matter, |worker| {
                 match left_out.flatten() {
@@ -1724,6 +1731,7 @@ impl<'a> Worker<'a> {
             Step::Browser(browser) => self.run_browser(test, browser, deadline),
             Step::Serve(serve) => self.serve(test, serve, deadline),
             Step::Bench(bench) => self.bench(bench, deadline),
+            Step::Measure(measure) => self.measure(measure, deadline),
             Step::Serial { text, .. } => self.wait_serial(text, step.stall_limit(test), deadline),
             Step::Power(action) => self.power(*action, deadline),
             Step::Link(up) => self.driver.set_link(*up).map(|()| None).map_err(StepFailure::Error),
@@ -2484,6 +2492,28 @@ impl<'a> Worker<'a> {
     /// Runs a benchmark program and holds the rows the step names to
     /// Linux's, which the machine's Linux twin measures once per run.
     fn bench(&mut self, bench: &Bench, deadline: Instant) -> Result<Option<String>, StepFailure> {
+        self.with_twin(deadline, |worker, linux| worker.hold_to_linux(bench, linux, deadline))
+    }
+
+    /// Runs a benchmark program after the machine's Linux twin has
+    /// measured, and keeps every row it prints. The result is published
+    /// whole, so no row is held to Linux's here and a difference in speed
+    /// never fails the step.
+    fn measure(
+        &mut self,
+        measure: &Measure,
+        deadline: Instant,
+    ) -> Result<Option<String>, StepFailure> {
+        self.with_twin(deadline, |worker, linux| worker.keep_rows(measure, linux, deadline))
+    }
+
+    /// Runs `step` with the rows of the machine's Linux twin, measuring
+    /// the twin first when this run has not.
+    fn with_twin(
+        &mut self,
+        deadline: Instant,
+        step: impl FnOnce(&mut Self, &BTreeMap<String, f64>) -> Result<Option<String>, StepFailure>,
+    ) -> Result<Option<String>, StepFailure> {
         let Some(kit) = self.shared.linux else {
             return Err(StepFailure::Skip(NO_KIT.into()));
         };
@@ -2493,7 +2523,7 @@ impl<'a> Worker<'a> {
             Some(linux) => linux,
             None => self.measure_twin(kit, self.boot, deadline)?,
         };
-        let outcome = self.hold_to_linux(bench, &linux, deadline);
+        let outcome = step(self, &linux);
         self.linux = Some(linux);
         outcome
     }
@@ -2571,21 +2601,8 @@ impl<'a> Worker<'a> {
         }
         let (output, shown) = self.execute(&bench.command, bench.root, None, deadline)?;
         let fail = |why: String| Err(StepFailure::Fail(format!("{why}\n{shown}")));
-        match output.status {
-            None => return fail("it was still running at the test's time limit".into()),
-            Some(0) => {}
-            Some(status) => {
-                // The program's own last word (its error, usually) makes the
-                // first line, so each way of breaking is a finding of its own.
-                let said = output
-                    .text
-                    .lines()
-                    .rev()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with("BENCH"))
-                    .unwrap_or("nothing");
-                return fail(format!("the benchmark program exited with status {status}: {said}"));
-            }
+        if let Err(why) = bench::exited_cleanly(&output) {
+            return fail(why);
         }
         let dukovo = bench::parse(&output.text);
         let rows = match bench::compare(&bench.rows, bench.limit, &dukovo, linux) {
@@ -2615,6 +2632,23 @@ impl<'a> Worker<'a> {
                 "slower than Linux: the rows marked over take more than their share of Linux's time\n{table}{printed}"
             )))
         }
+    }
+
+    /// Runs the step's program and keeps every row it printed in the note.
+    fn keep_rows(
+        &mut self,
+        measure: &Measure,
+        linux: &BTreeMap<String, f64>,
+        deadline: Instant,
+    ) -> Result<Option<String>, StepFailure> {
+        let (output, shown) = self.execute(&measure.command, measure.root, None, deadline)?;
+        let note = bench::kept(&output, linux)
+            .map_err(|why| StepFailure::Fail(format!("{why}\n{shown}")))?;
+        // Numbers from an emulator are never a result worth publishing.
+        if self.driver.emulated() {
+            return Err(StepFailure::Skip(format!("{EMULATED}\n{note}")));
+        }
+        Ok(Some(note))
     }
 
     /// Waits until the machine turns itself off, as after `poweroff`.
