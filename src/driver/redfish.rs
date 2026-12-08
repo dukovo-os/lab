@@ -53,7 +53,7 @@ use crate::bench::Kit;
 use crate::ipmi_sol::{self, IpmiSolReader};
 use crate::machines::RedfishSettings;
 use crate::netboot::{self, Offer};
-use crate::redfish::{self, Event, Redfish, ResetKind, Vendor};
+use crate::redfish::{self, Event, Redfish, Refused, ResetKind, Vendor};
 use crate::serial::{ConsoleLog, SerialReader};
 use crate::ssh;
 use crate::suite::{Button, PowerAction, Stick};
@@ -68,6 +68,12 @@ const HARD_OFF_AGAIN: Duration = Duration::from_secs(5);
 /// How long the BMC may go on saying the machine is off after turning it
 /// on.
 const ON_TIME: Duration = Duration::from_secs(30);
+
+/// How long the driver waits before asking again to turn the machine on
+/// when the BMC refused with 500. An iDRAC refuses so for a few seconds
+/// after the system turned itself off, as a Linux twin does when it is
+/// done, though it already says the system is off.
+const ON_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long after turning the machine on or resetting it the next power
 /// change waits. An iDRAC takes a power change at any time, so the wait is
@@ -113,6 +119,9 @@ pub struct RedfishDriver {
     /// power change after it waits ([`START_SETTLE`]).
     last_start: Option<Instant>,
     start_settle: Duration,
+    /// How long a refused turn on waits before it is asked again
+    /// ([`ON_AGAIN`]).
+    on_again: Duration,
     /// How long a fresh boot may take to load the writer and write the
     /// image.
     write_time: Duration,
@@ -183,6 +192,7 @@ impl RedfishDriver {
             power: None,
             last_start: None,
             start_settle: START_SETTLE,
+            on_again: ON_AGAIN,
             write_time,
             screen,
             events_before,
@@ -198,6 +208,11 @@ impl RedfishDriver {
 
     /// Changes the power through the BMC, and notes it.
     fn change(&mut self, kind: ResetKind) -> Result<(), String> {
+        self.change_answered(kind).map_err(|refused| refused.message)
+    }
+
+    /// [`Self::change`], with the status the BMC refused it with.
+    fn change_answered(&mut self, kind: ResetKind) -> Result<(), Refused> {
         self.power = None;
         if let Some(started) = self.last_start
             && kind != ResetKind::On
@@ -217,7 +232,7 @@ impl RedfishDriver {
                 self.last_start = Some(Instant::now());
             }
             Ok(()) => {}
-            Err(err) => self.note(&format!("power: {err}")),
+            Err(refused) => self.note(&format!("power: {}", refused.message)),
         }
         changed
     }
@@ -245,9 +260,29 @@ impl RedfishDriver {
         }
     }
 
-    /// Turns the machine on, and waits until the BMC says it is.
+    /// Turns the machine on, and waits until the BMC says it is. A turn on
+    /// the BMC refuses with 500 while the machine stays off is asked again
+    /// ([`ON_AGAIN`]) until [`ON_TIME`] has passed: an iDRAC refuses so for
+    /// a few seconds after the system turned itself off.
     fn turn_on(&mut self) -> Result<(), String> {
-        self.change(ResetKind::On)?;
+        let asked_until = Instant::now() + ON_TIME;
+        loop {
+            match self.change_answered(ResetKind::On) {
+                Ok(()) => break,
+                Err(refused)
+                    if refused.status == Some(500)
+                        && Instant::now() + self.on_again < asked_until
+                        && !self.setup.stop.requested() =>
+                {
+                    std::thread::sleep(self.on_again);
+                    if self.read_power()? {
+                        break;
+                    }
+                    self.note("power: the machine is still off; asking again to turn it on");
+                }
+                Err(refused) => return Err(refused.message),
+            }
+        }
         let deadline = Instant::now() + ON_TIME;
         loop {
             let said = self.read_power();
@@ -1162,6 +1197,31 @@ mod tests {
         assert_eq!(offs, 2);
         assert!(log(&bench).contains("power: the BMC at"), "{}", log(&bench));
         assert!(log(&bench).contains("answered 500"), "{}", log(&bench));
+    }
+
+    #[test]
+    fn a_turn_on_the_bmc_refuses_just_after_the_machine_went_off_is_asked_again() {
+        let mut bench = bench("redfish-refused-on", false);
+        bench.driver.on_again = Duration::from_millis(20);
+        let soon = Instant::now() + Duration::from_secs(10);
+        bench.fake.state.lock().unwrap().refused_ons = 2;
+        bench.driver.power(PowerAction::On, soon).unwrap();
+        assert!(bench.driver.is_on());
+        let ons = bench.fake.calls().iter().filter(|call| *call == "POST Reset On").count();
+        assert_eq!(ons, 3);
+        assert!(log(&bench).contains("answered 500"), "{}", log(&bench));
+        assert_eq!(log(&bench).matches("asking again to turn it on").count(), 2);
+    }
+
+    #[test]
+    fn a_turn_on_refused_for_another_reason_is_not_asked_again() {
+        let mut bench = bench("redfish-no-on", false);
+        bench.driver.on_again = Duration::from_millis(20);
+        bench.fake.state.lock().unwrap().reset_types = Some(vec!["ForceOff".into()]);
+        let soon = Instant::now() + Duration::from_secs(5);
+        let err = bench.driver.power(PowerAction::On, soon).unwrap_err();
+        assert!(err.contains("does not take the reset type On"), "{err}");
+        assert!(!log(&bench).contains("asking again to turn it on"), "{}", log(&bench));
     }
 
     #[test]
