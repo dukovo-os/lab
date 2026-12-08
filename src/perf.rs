@@ -15,11 +15,12 @@
 //! Every run is kept whole, both systems' numbers from it, and the file
 //! holds the runs themselves; the page takes each side's median and range.
 //! A run is thrown away only when it says nothing of either system: its
-//! test did not pass the first time (a rerun never counts), or the two
-//! systems ran the CPUs at different clocks. The benchmarks time one
-//! dependent add as they start (`cpu_cycle`) and as they end
-//! (`cpu_cycle_end`), and each must agree between the systems within
-//! [`CLOCK_TOLERANCE`]. A run thrown away is in the file, with the reason.
+//! test did not pass the first time (a rerun never counts), its process
+//! ended before it recorded the test's result, or the two systems ran the
+//! CPUs at different clocks. The benchmarks time one dependent add as they
+//! start (`cpu_cycle`) and as they end (`cpu_cycle_end`), and each must
+//! agree between the systems within [`CLOCK_TOLERANCE`]. A run thrown away
+//! is in the file, with the reason.
 //!
 //! The file's format, `dukovo-performance/1`, is the one `ob bench
 //! --public` writes for a virtual machine, described in Dukovo's
@@ -38,7 +39,7 @@ use crate::Error;
 use crate::bench::{self, KitAbout};
 use crate::bundle::{LinuxKitRecord, Outcome, ResultsFile, RunRecord};
 use crate::machines::{Machine, Public};
-use crate::store;
+use crate::{status, store};
 
 /// The test whose runs a result file is made of.
 pub const TEST: &str = "performance/public";
@@ -63,6 +64,11 @@ const CLOCK_ROWS: [(&str, &str); 2] =
 /// What the POSIX benchmarks print before their scaling rows, with the
 /// number of CPUs they may run on after it.
 const CPUS_LINE: &str = "posix-bench: open/close scaling on ";
+
+/// Why a run whose process ended in the middle of the test is not kept: a
+/// run writes its results as it ends, so such a run has none.
+const DIED: &str = "the run's process ended before it recorded the test's result, so it has \
+                    nothing to compare";
 
 /// `dukovo-lab perf export`: writes the result file of `machine`'s runs of
 /// [`TEST`] with `build` to `out`.
@@ -93,7 +99,7 @@ pub struct Run {
     /// When it started, in RFC 3339.
     pub started: String,
     /// Why the run says nothing of either system, when its test did not
-    /// pass the first time.
+    /// pass the first time or its process ended in the middle of it.
     pub unfinished: Option<String>,
     /// Each system's rows: nanoseconds per operation, by name.
     pub dukovo: BTreeMap<String, f64>,
@@ -104,6 +110,22 @@ pub struct Run {
     pub kit: Option<LinuxKitRecord>,
     /// The build, as `ob lab` names it: `0.13.0 fd2a9e8`.
     pub build: String,
+}
+
+impl Run {
+    /// The run `record` names, with nothing measured yet.
+    fn new(record: &RunRecord) -> Run {
+        Run {
+            id: record.id.clone(),
+            started: record.started.clone(),
+            unfinished: None,
+            dukovo: BTreeMap::new(),
+            linux: BTreeMap::new(),
+            cpus: None,
+            kit: record.linux_kit.clone(),
+            build: record.build.clone().unwrap_or_default(),
+        }
+    }
 }
 
 /// Each row's time in a program's output, from the first line that gives
@@ -128,8 +150,8 @@ fn cpus_in(text: &str) -> Option<u32> {
 }
 
 /// Every run in `store` that ran [`TEST`] on `machine` with `build`, in the
-/// order they ran. A run whose test did not pass the first time is there
-/// too, as [`Run::unfinished`].
+/// order they ran. A run whose test did not pass the first time, or whose
+/// process ended in the middle of it, is there too, as [`Run::unfinished`].
 pub fn runs_of(store: &Path, machine: &str, build: &str) -> Result<Vec<Run>, Error> {
     let mut bundles = Vec::new();
     let days = store.join("runs");
@@ -147,6 +169,8 @@ pub fn runs_of(store: &Path, machine: &str, build: &str) -> Result<Vec<Run>, Err
         }
         if let Some(run) = read_run(&bundle, &record, machine)? {
             runs.push(run);
+        } else if died_in_test(store, &bundle, &record.id, machine) {
+            runs.push(Run { unfinished: Some(DIED.into()), ..Run::new(&record) });
         }
     }
     runs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -163,9 +187,28 @@ fn read_dir(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect())
 }
 
+/// Whether run `id`, in `bundle`, began [`TEST`] on `machine` and then
+/// died, its process ending before the run did. It is one of the machine's
+/// runs of the test all the same, so the file names it. A run still going
+/// is not, nor is one that never began the test on the machine, as when
+/// another machine of its pool took the test.
+fn died_in_test(store: &Path, bundle: &Path, id: &str, machine: &str) -> bool {
+    // The lock first, as `status` reads a run: a run writes its end to
+    // run.json before it lets go of its lock, so a run.json with no end,
+    // read once the lock is free, is a dead run's.
+    if store::is_running(store, id)
+        || store::read_run(bundle).is_none_or(|record| record.ended.is_some())
+    {
+        return false;
+    }
+    status::read_events(bundle).iter().any(|event| {
+        event["event"] == "test-started" && event["test"] == TEST && event["machine"] == machine
+    })
+}
+
 /// The run in `bundle`, whose run.json is `record`, as [`TEST`] ran on
-/// `machine`; none when the test has no result there yet (the run is
-/// still going, or was stopped before it).
+/// `machine`; none when the test has no result there (the run is still
+/// going, or ended before it recorded one).
 fn read_run(bundle: &Path, record: &RunRecord, machine: &str) -> Result<Option<Run>, Error> {
     let path = bundle.join("results.json");
     let Ok(text) = fs::read_to_string(&path) else { return Ok(None) };
@@ -176,16 +219,7 @@ fn read_run(bundle: &Path, record: &RunRecord, machine: &str) -> Result<Option<R
     else {
         return Ok(None);
     };
-    let mut run = Run {
-        id: record.id.clone(),
-        started: record.started.clone(),
-        unfinished: None,
-        dukovo: BTreeMap::new(),
-        linux: BTreeMap::new(),
-        cpus: None,
-        kit: record.linux_kit.clone(),
-        build: record.build.clone().unwrap_or_default(),
-    };
+    let mut run = Run::new(record);
     // The reason is the lab's own text, which may name the lab's
     // machines and network, so the file gives only what came out.
     let unfinished = match result.result {
@@ -572,17 +606,7 @@ mod tests {
 
         /// Adds a run made as `made` says, a minute after the one before.
         fn add(&mut self, made: &Made) -> String {
-            self.made += 1;
-            let id = format!("20261208-10{:02}00-{:04x}", self.made, self.made);
-            let bundle = format!("runs/2026-12-08/{id}");
-            let run = json!({
-                "schema": 1, "id": id, "harness": "dukovo-lab 0.1.0",
-                "started": format!("2026-12-08T10:{:02}:00Z", self.made), "ended": null,
-                "build": made.build, "image": "dukovo.img",
-                "machines": [{ "name": "optiplex-1", "about": "the office desktop", "driver": "amt" }],
-                "tests": [TEST], "summary": null, "linux_kit": made.kit,
-            });
-            self.dir.write(&format!("{bundle}/run.json"), &run.to_string());
+            let (id, bundle) = self.begin(made);
             let dukovo = format!(
                 "clock: Dukovo 3.20 GHz, Linux 3.20 GHz\nDukovo printed:\n\
                  BENCH name=cpu_cycle_cold ns=0.5 iterations=1\n\
@@ -614,6 +638,33 @@ mod tests {
             );
             self.dir.write(&format!("{bundle}/logs/optiplex-1/linux-boot-2.log"), &linux);
             id
+        }
+
+        /// Adds a run that has no results: its process died, or it is
+        /// still going. Its test began on optiplex-1 when `began`.
+        fn add_unended(&mut self, began: bool) -> String {
+            let (id, bundle) = self.begin(&Made::good((1.0, 1.0)));
+            let machine = if began { "optiplex-1" } else { "optiplex-2" };
+            let event = json!({ "event": "test-started", "machine": machine, "test": TEST });
+            self.dir.write(&format!("{bundle}/events.jsonl"), &format!("{event}\n"));
+            id
+        }
+
+        /// Writes the run.json of a run of [`TEST`] with `made`'s build and
+        /// kit, a minute after the one before, and gives its id and bundle.
+        fn begin(&mut self, made: &Made) -> (String, String) {
+            self.made += 1;
+            let id = format!("20261208-10{:02}00-{:04x}", self.made, self.made);
+            let bundle = format!("runs/2026-12-08/{id}");
+            let run = json!({
+                "schema": 1, "id": id, "harness": "dukovo-lab 0.1.0",
+                "started": format!("2026-12-08T10:{:02}:00Z", self.made), "ended": null,
+                "build": made.build, "image": "dukovo.img",
+                "machines": [{ "name": "optiplex-1", "about": "the office desktop", "driver": "amt" }],
+                "tests": [TEST], "summary": null, "linux_kit": made.kit,
+            });
+            self.dir.write(&format!("{bundle}/run.json"), &run.to_string());
+            (id, bundle)
         }
 
         fn runs(&self) -> Vec<Run> {
@@ -707,6 +758,22 @@ mod tests {
             ]
         );
         assert!(runs.iter().all(|run| run.dukovo.is_empty()));
+    }
+
+    #[test]
+    fn a_run_that_died_in_the_test_is_named_and_one_still_going_is_not() {
+        let mut store = Store::new("perf-died");
+        let first = store.add(&Made::good((100.0, 110.0)));
+        let died = store.add_unended(true);
+        // Another machine of a pool took the test in this run.
+        store.add_unended(false);
+        let going = store.add_unended(true);
+        let running = store::Running::start(store.dir.path(), &going, &["optiplex-1"]).unwrap();
+        let runs = store.runs();
+        running.end();
+        assert_eq!(runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(), [first, died]);
+        assert_eq!(why_not_kept(&runs[1]).as_deref(), Some(DIED));
+        assert!(runs[1].dukovo.is_empty() && runs[1].linux.is_empty());
     }
 
     #[test]
