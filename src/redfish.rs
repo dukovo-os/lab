@@ -71,6 +71,22 @@ const BUSY_AGAIN: Duration = Duration::from_secs(2);
 /// The only address plain HTTP is allowed for.
 const LOOPBACK: &str = "127.0.0.1";
 
+/// A call the BMC did not do: the status it answered with, when it
+/// answered, and what to tell the person.
+#[derive(Debug)]
+pub struct Refused {
+    /// The HTTP status of the BMC's answer; none when the call was not
+    /// made or not answered.
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl From<String> for Refused {
+    fn from(message: String) -> Self {
+        Refused { status: None, message }
+    }
+}
+
 /// `ComputerSystem.Reset`'s types the lab uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetKind {
@@ -315,8 +331,14 @@ impl Redfish {
     /// Makes one call and gives the answer's body, parsed; an empty body
     /// is null. A busy BMC's 503 is asked again for [`BUSY_TIME`].
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        self.answer(method, path, body).map_err(|refused| refused.message)
+    }
+
+    /// [`Redfish::call`], with the status of an answer that is not a
+    /// success.
+    fn answer(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Refused> {
         if !path.starts_with("/redfish/") {
-            return Err(format!("the BMC named {path}, which is not a Redfish path"));
+            return Err(format!("the BMC named {path}, which is not a Redfish path").into());
         }
         let body = body.map(Value::to_string);
         let config = self.config(method, path, body.as_deref())?;
@@ -336,6 +358,7 @@ impl Redfish {
                     "the BMC at {} answered {method} {path} with text that is not JSON",
                     self.base
                 )
+                .into()
             });
         }
         let why = answer.ok().and_then(|answer| error_message(&answer)).unwrap_or_default();
@@ -346,10 +369,16 @@ impl Redfish {
             _ => String::new(),
         };
         let why = if why.is_empty() { String::new() } else { format!(": {why}") };
-        Err(hide(
-            &format!("the BMC at {} answered {status} to {method} {path}{why}{hint}", self.base),
-            &self.password,
-        ))
+        Err(Refused {
+            status: Some(status),
+            message: hide(
+                &format!(
+                    "the BMC at {} answered {status} to {method} {path}{why}{hint}",
+                    self.base
+                ),
+                &self.password,
+            ),
+        })
     }
 
     /// Runs curl with `config` on its standard input and gives the
@@ -465,8 +494,9 @@ impl Redfish {
     /// # Errors
     ///
     /// Fails when the BMC lists the types it takes and `kind` is not
-    /// one, when it names no target, and when it turns the request down.
-    pub fn reset(&self, kind: ResetKind) -> Result<(), String> {
+    /// one, when it names no target, and when it turns the request down,
+    /// with the status it answered.
+    pub fn reset(&self, kind: ResetKind) -> Result<(), Refused> {
         let system = self.get(&self.system()?)?;
         let action = &system["Actions"]["#ComputerSystem.Reset"];
         let target = action["target"]
@@ -479,10 +509,11 @@ impl Redfish {
                     "the BMC does not take the reset type {} (it takes {})",
                     kind.name(),
                     allowed.join(", ")
-                ));
+                )
+                .into());
             }
         }
-        self.call("POST", target, Some(&json!({ "ResetType": kind.name() }))).map(drop)
+        self.answer("POST", target, Some(&json!({ "ResetType": kind.name() }))).map(drop)
     }
 
     /// Has the machine boot from the network, with UEFI, the next time
@@ -758,6 +789,10 @@ pub mod fake {
         pub slow_off_reads: u32,
         /// The reads left before a slow `ForceOff` turns the system off.
         turning_off: Option<u32>,
+        /// How many `On`s the BMC answers with 500 though the system is
+        /// off, as an iDRAC does for a few seconds after the system has
+        /// turned itself off.
+        pub refused_ons: u32,
         /// How many calls the BMC answers with 503 before it serves them.
         pub busy_answers: u32,
         /// The reset types the system lists; none lists none.
@@ -814,6 +849,7 @@ pub mod fake {
                 ignored_force_offs: 0,
                 slow_off_reads: 0,
                 turning_off: None,
+                refused_ons: 0,
                 busy_answers: 0,
                 reset_types: Some(
                     ["On", "ForceOff", "GracefulShutdown", "ForceRestart"]
@@ -1017,6 +1053,13 @@ pub mod fake {
     fn reset_system(state: &mut State, kind: &str) -> Response {
         state.calls.push(format!("POST Reset {kind}"));
         match kind {
+            "On" if state.refused_ons > 0 => {
+                state.refused_ons -= 1;
+                return error(
+                    500,
+                    "The requested operation cannot be completed because of an internal error.",
+                );
+            }
             "On" | "ForceRestart" => {
                 state.power = "On".into();
                 let network = std::mem::take(&mut state.network_next);
@@ -1206,12 +1249,20 @@ mod tests {
         );
         bmc.state.lock().unwrap().reset_types = Some(vec!["On".into(), "ForceOff".into()]);
         let err = redfish.reset(ResetKind::ForceRestart).unwrap_err();
-        assert!(err.contains("ForceRestart") && err.contains("On, ForceOff"), "{err}");
+        assert!(err.message.contains("ForceRestart"), "{}", err.message);
+        assert!(err.message.contains("On, ForceOff"), "{}", err.message);
+        assert_eq!(err.status, None, "refused before it was asked");
         assert_eq!(bmc.calls().len(), 4);
+        // A refusal the BMC answers carries its status.
+        bmc.state.lock().unwrap().refused_ons = 1;
+        let err = redfish.reset(ResetKind::On).unwrap_err();
+        assert_eq!(err.status, Some(500));
+        assert!(err.message.contains("answered 500 to POST"), "{}", err.message);
+        assert_eq!(bmc.calls().len(), 5);
         // A BMC that lists none is asked.
         bmc.state.lock().unwrap().reset_types = None;
         redfish.reset(ResetKind::ForceRestart).unwrap();
-        assert_eq!(bmc.calls().len(), 5);
+        assert_eq!(bmc.calls().len(), 6);
     }
 
     #[test]
