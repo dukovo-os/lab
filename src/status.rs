@@ -165,7 +165,7 @@ pub struct Status {
 }
 
 /// A run's events, skipping a line still being written.
-fn read_events(bundle: &Path) -> Vec<Value> {
+pub(crate) fn read_events(bundle: &Path) -> Vec<Value> {
     fs::read_to_string(bundle.join("events.jsonl"))
         .unwrap_or_default()
         .lines()
