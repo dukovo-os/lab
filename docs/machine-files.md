@@ -43,6 +43,7 @@ is the same with an HDMI capture stick, a CH9329 cable and a serial cable.
 | `spare` | no | `true` keeps the machine out of a run on its pool, which uses it to run failed tests again (below). Needs `pool`. |
 | `secure_boot` | no | `true` for a machine that tests Secure Boot (below). Default `false`. |
 | `ready` | no | The serial console line that says the machine has booted. Default `Boot complete.` |
+| `net` | no | The network port the lab network's cable is in, as Dukovo names it: `net0` (the default), `net1` and so on. Tests name it `{net}`, so a server cabled to its second port runs the network tests on that port. A QEMU machine has none: the lab's QEMU always cables `net0`. |
 | `[public]` | no | What the published performance page says about the machine (below). |
 | `[controls]` | no | Who does each control (below). |
 | `[qemu]` | no | A QEMU machine's hardware (below). |

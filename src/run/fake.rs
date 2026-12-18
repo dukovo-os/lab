@@ -3308,3 +3308,37 @@ fn a_browser_step_that_asks_for_the_address_opens_the_machine_there_with_no_forw
     assert_eq!(results[0].result, Outcome::Pass, "{:?}", results[0].reason);
     assert!(!bundle.join("logs/addressed/web-console-forward-9090.log").exists());
 }
+
+#[test]
+fn a_run_step_names_the_port_the_machine_file_says_its_cable_is_in() {
+    let setting = setting_with(&[(
+        "features/address.toml",
+        "about = \"the cabled port\"\ntime = \"1m\"\n\
+         [[step]]\nrun = \"reach {net}\"\nexpect = \"reached {net}\"\n",
+    )]);
+    // Naming its own port, the machine reaches nothing of the lab PC's.
+    assert!(!setting.tests[0].controls().contains(&Control::Peer));
+    let machines = [
+        Machine { name: "first".into(), ..setting.qemu.clone() },
+        Machine { name: "second".into(), net: "net1".into(), ..setting.qemu.clone() },
+    ];
+    let request = Request {
+        tests: setting.tests.iter().collect(),
+        machines: machines.iter().collect(),
+        image: "dukovo.img".into(),
+        store: setting.dir.path().join("store"),
+        key: Some(setting.dir.path().join("lab_ed25519")),
+        id: Some(crate::bundle::new_run_id(crate::clock::Utc::now())),
+        ..Request::default()
+    };
+    let ended = run(&request, &Reporter::silent(), &start_fake).unwrap();
+    assert_eq!(ended.summary, Summary { passed: 2, failed: 0, skipped: 0, errors: 0 });
+    let bundle = crate::store::bundle_dir(&request.store, request.id.as_deref().unwrap());
+    let results: crate::bundle::ResultsFile =
+        serde_json::from_str(&fs::read_to_string(bundle.join("results.json")).unwrap()).unwrap();
+    for (machine, net) in [("first", "net0"), ("second", "net1")] {
+        let result = results.results.iter().find(|r| r.machine == machine).unwrap();
+        let log = fs::read_to_string(bundle.join(result.log.as_ref().unwrap())).unwrap();
+        assert!(log.contains(&format!("reached {net}")), "{machine}: {log}");
+    }
+}

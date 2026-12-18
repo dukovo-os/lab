@@ -2191,6 +2191,7 @@ impl<'a> Worker<'a> {
             Token::Machine => self.driver.machine_address().ok_or_else(|| {
                 StepFailure::Error("this machine's driver has no address for the machine".into())
             }),
+            Token::Net => Ok(self.machine.net.clone()),
             Token::Amt => self.driver.amt_address().ok_or_else(|| {
                 StepFailure::Error("this machine's driver has no address for its AMT".into())
             }),
