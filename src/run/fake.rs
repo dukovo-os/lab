@@ -454,6 +454,21 @@ impl Driver for FakeMachine {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 (Some(0), String::new())
             }
+            // Waits, on any machine but `fast`, until the run has let the
+            // machine `fast` go, as another run would find it.
+            "outlast fast" if self.name == "fast" => (Some(0), "free\n".into()),
+            "outlast fast" => {
+                let runs = self.logs.ancestors().find(|path| path.ends_with("runs")).unwrap();
+                let store = runs.parent().unwrap();
+                let free = (0..500).any(|_| {
+                    let free = crate::store::machine_user(store, "fast").is_none();
+                    if !free {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    free
+                });
+                (Some(0), if free { "free\n" } else { "held\n" }.into())
+            }
             // Says what it was given on its input, as a command a test
             // hands a file's text to does with it.
             "cat" => (Some(0), input.unwrap_or_default().to_string()),
@@ -3307,4 +3322,59 @@ fn a_browser_step_that_asks_for_the_address_opens_the_machine_there_with_no_forw
     let (bundle, results) = run_browsers(&setting, &named(&setting, "addressed"));
     assert_eq!(results[0].result, Outcome::Pass, "{:?}", results[0].reason);
     assert!(!bundle.join("logs/addressed/web-console-forward-9090.log").exists());
+}
+
+#[test]
+fn a_run_step_names_the_port_the_machine_file_says_its_cable_is_in() {
+    let setting = setting_with(&[(
+        "features/address.toml",
+        "about = \"the cabled port\"\ntime = \"1m\"\n\
+         [[step]]\nrun = \"reach {net}\"\nexpect = \"reached {net}\"\n",
+    )]);
+    // Naming its own port, the machine reaches nothing of the lab PC's.
+    assert!(!setting.tests[0].controls().contains(&Control::Peer));
+    let machines = [
+        Machine { name: "first".into(), ..setting.qemu.clone() },
+        Machine { name: "second".into(), net: "net1".into(), ..setting.qemu.clone() },
+    ];
+    let request = Request {
+        tests: setting.tests.iter().collect(),
+        machines: machines.iter().collect(),
+        image: "dukovo.img".into(),
+        store: setting.dir.path().join("store"),
+        key: Some(setting.dir.path().join("lab_ed25519")),
+        id: Some(crate::bundle::new_run_id(crate::clock::Utc::now())),
+        ..Request::default()
+    };
+    let ended = run(&request, &Reporter::silent(), &start_fake).unwrap();
+    assert_eq!(ended.summary, Summary { passed: 2, failed: 0, skipped: 0, errors: 0 });
+    let bundle = crate::store::bundle_dir(&request.store, request.id.as_deref().unwrap());
+    let results: crate::bundle::ResultsFile =
+        serde_json::from_str(&fs::read_to_string(bundle.join("results.json")).unwrap()).unwrap();
+    for (machine, net) in [("first", "net0"), ("second", "net1")] {
+        let result = results.results.iter().find(|r| r.machine == machine).unwrap();
+        let log = fs::read_to_string(bundle.join(result.log.as_ref().unwrap())).unwrap();
+        assert!(log.contains(&format!("reached {net}")), "{machine}: {log}");
+    }
+}
+
+#[test]
+fn a_machine_named_on_its_own_is_let_go_when_its_tests_and_reruns_end() {
+    let setting = setting_with(&[
+        FLIP,
+        (
+            "features/outlast.toml",
+            "about = \"outlasts fast\"\ntime = \"1m\"\n[[step]]\nrun = \"outlast fast\"\nexpect = \"free\"\n",
+        ),
+    ]);
+    let fast = named(&setting, "fast");
+    let slow = named(&setting, "slow");
+    let (done, results, _) = run_with_reruns(&setting, vec![&fast, &slow], Vec::new(), true);
+    // The slow machine saw the fast one free while its own run went on.
+    let outlast = results.iter().find(|r| r.machine == "slow" && r.test == "features/outlast");
+    assert_eq!(outlast.unwrap().result, Outcome::Pass, "{results:?}");
+    // The failure was run again on its own machine before it was let go.
+    let flip = results.iter().find(|r| r.result == Outcome::Fail).unwrap();
+    assert_eq!(flip.rerun.as_ref().map(|rerun| rerun.machine.as_str()), Some(&*flip.machine));
+    assert!(done.bundle.join(format!("logs/{}/rerun", flip.machine)).is_dir());
 }

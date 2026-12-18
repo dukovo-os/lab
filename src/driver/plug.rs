@@ -537,8 +537,8 @@ pub fn check(settings: &PlugSettings, key: Option<&Path>) -> Vec<Check> {
         "power button",
         Err((
             Verdict::Note,
-            "a plug cannot ask the system to shut down, so steps that press the power button \
-             or shut down fail on this machine"
+            "a plug cannot ask the system to shut down, so tests that press the power button \
+             or shut down are skipped on this machine"
                 .into(),
         )),
     ));

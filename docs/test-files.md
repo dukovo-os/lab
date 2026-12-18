@@ -82,8 +82,8 @@ Each step has exactly one action key, and only the options that go with it.
 | `browser = "<script>"` | `engines`, `port` | Opens the page the machine serves in real browsers on the lab PC, one engine after another, and runs `script`, a `.mjs` file in the test's folder, against it. Passes when the script ends in every engine that runs; an engine the lab PC does not have, or cannot start, is skipped. See [Browser tests](#browser-tests). | peer |
 | `serial = "<text>"` | `early` | Waits for the text on the serial console, after the last text a step found. A test that booted the machine searches its whole boot; a test sharing a boot sees only what came after it started; after `power = "on"` or `"reset"`, only what the new boot printed. `early = true` says the text comes from the firmware, GRUB, or the system before its network is up or after it goes down (its last lines before a power-off): a console that starts with the network, a plug machine's netlog, never shows it, so the step needs `early-console` and a machine without it skips the test rather than waiting out its limit. | serial, or early-console with `early` |
 | `power = "on"` | | Powers the machine on. | power |
-| `power = "off"` | | Presses the power button and waits until the machine is off. Fails if it is still on at the time limit. | power |
-| `power = "button"` | | Presses the power button and goes on at once. | power |
+| `power = "off"` | | Presses the power button and waits until the machine is off. Fails if it is still on at the time limit. | button |
+| `power = "button"` | | Presses the power button and goes on at once. | button |
 | `power = "reset"` | | Presses reset. | power |
 | `power = "cut"` | | Pulls the power cord: the system gets no warning. | cord |
 | `link = "down"` or `"up"` | | Pulls or plugs in the network cable. | link |
@@ -523,6 +523,7 @@ real machine. The runner fills them in, in the command, `input`,
 | `{peer}` | The lab PC's address as the machine sees it: under QEMU, `10.0.2.2`, where the guest reaches the lab PC's own loopback. | run, host |
 | `{port:NAME}` | A port of the lab PC's, free for TCP and UDP when the test first names it and the same for the rest of the test, for one of its servers: `{port:kdc}`, `{port:smb}`. | run, host |
 | `{machine}` | The machine's address as the lab PC reaches it: under QEMU, `127.0.0.1`. | host |
+| `{net}` | The machine's network port that the lab network's cable is in, as Dukovo names it: `net0`, unless the machine file's `net` names another, as a server cabled to its second port does. | run, host |
 | `{amt}` | The address of the machine's Intel AMT on the lab network, for its web and WS-Management ports (16992, or 16993 over TLS from AMT 16.1 on). A test that names it needs the `amt` control: machines without AMT, as QEMU, skip it. | host |
 | `{amt-web}` | The URL of the machine's AMT's web server: `http://` on port 16992, or `https://` on port 16993 when the machine file pins AMT's key (`amt.pin`), as AMT from release 16.1 on serves nothing in the clear. AMT's certificate is its own, so `curl` needs `-k` to reach it; the lab's own calls to AMT check its pin. Needs the `amt` control, as `{amt}` does. | host |
 | `{guest-agent}` | The lab PC's end of the machine's QEMU guest agent channel, a Unix socket, for a test with `hardware = ["guest-agent"]`: `socat - UNIX-CONNECT:{guest-agent}` speaks to the agent as a hypervisor does. | host |

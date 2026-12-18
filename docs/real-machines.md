@@ -498,6 +498,7 @@ written before that.
 | `power = "on"` | The plug is switched on. When the plug is on but the machine draws less than `on_watts`, the machine shut itself down, and the plug is cycled. |
 | `power = "reset"` | The plug off, 5 seconds, on. |
 | `power = "cut"` (`cord`) | The plug off: a hard power loss, as when the cord is pulled. |
+| `power = "off"` and `"button"` (`button`) | None: the plug cannot ask the system to shut down, so a test with either step is skipped on the machine. |
 | `power = "button"` and `"off"` | Not available: a plug cannot ask the system to shut down, so these steps fail here, as on an AMT machine that does not answer; `machines check` says so. |
 | `serial` | The netlog, or the serial cable when the file names one: each boot's console is `logs/<machine>/serial-<n>.log`. Over netlog it is one line to a record, as a serial log reads. |
 | `ssh`, `peer` | As for AMT: the machine's address and the lab PC's on the lab network. |
