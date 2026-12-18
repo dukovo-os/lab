@@ -624,6 +624,7 @@ impl Step {
             Step::Serial { early: true, .. } => Some(Control::EarlyConsole),
             Step::Serial { .. } => Some(Control::Serial),
             Step::Power(PowerAction::Cut) => Some(Control::Cord),
+            Step::Power(PowerAction::Off | PowerAction::Button) => Some(Control::Button),
             Step::Power(_) | Step::WaitOff => Some(Control::Power),
             Step::Link(_) => Some(Control::Link),
             Step::PlugUsb(_) | Step::UnplugUsb => Some(Control::Usb),
@@ -2293,6 +2294,16 @@ expect = "1 received"
         );
         let controls: Vec<Control> = test.controls().into_iter().collect();
         assert_eq!(controls, [Control::Power, Control::Serial, Control::Link, Control::Ssh]);
+    }
+
+    #[test]
+    fn a_press_of_the_power_button_needs_the_button_and_the_rest_of_power_does_not() {
+        let control = |action| Step::Power(action).control();
+        assert_eq!(control(PowerAction::Off), Some(Control::Button));
+        assert_eq!(control(PowerAction::Button), Some(Control::Button));
+        assert_eq!(control(PowerAction::On), Some(Control::Power));
+        assert_eq!(control(PowerAction::Reset), Some(Control::Power));
+        assert_eq!(control(PowerAction::Cut), Some(Control::Cord));
     }
 
     #[test]

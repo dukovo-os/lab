@@ -33,8 +33,11 @@ use crate::Error;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Control {
-    /// Power on, shut down, the power button, reset.
+    /// Power on and reset.
     Power,
+    /// Pressing the power button so that the system shuts itself down, as
+    /// a person's press does. A plug can only cut the power.
+    Button,
     /// Pulling the power cord: a power cut the system gets no warning of.
     Cord,
     /// Reading the serial console.
@@ -102,8 +105,9 @@ pub enum Control {
 
 impl Control {
     /// Every control, in the order lists show them.
-    pub const ALL: [Control; 22] = [
+    pub const ALL: [Control; 23] = [
         Control::Power,
+        Control::Button,
         Control::Cord,
         Control::Serial,
         Control::EarlyConsole,
@@ -131,6 +135,7 @@ impl Control {
     pub fn name(self) -> &'static str {
         match self {
             Control::Power => "power",
+            Control::Button => "button",
             Control::Cord => "cord",
             Control::Serial => "serial",
             Control::EarlyConsole => "early-console",
@@ -733,6 +738,7 @@ fn driver_controls(driver: &DriverKind, plug: Option<&PlugSettings>) -> BTreeMap
         // cards and discs are a person's to handle.
         DriverKind::Amt => [
             Control::Power,
+            Control::Button,
             Control::Cord,
             Control::Serial,
             Control::EarlyConsole,
@@ -755,6 +761,7 @@ fn driver_controls(driver: &DriverKind, plug: Option<&PlugSettings>) -> BTreeMap
         // SSH and the lab PC's side, and net boot the Linux twin.
         DriverKind::Redfish => [
             Control::Power,
+            Control::Button,
             Control::Cord,
             Control::Serial,
             Control::EarlyConsole,
@@ -769,8 +776,8 @@ fn driver_controls(driver: &DriverKind, plug: Option<&PlugSettings>) -> BTreeMap
         .map(|control| (control, Who::Driver))
         .collect(),
         // The plug does power and the power cut (a hard power loss, which
-        // the system gets no warning of), netlog the console, and the lab
-        // network SSH and the lab PC's side. Each cable the machine file
+        // the system gets no warning of), but no press of the power button,
+        // netlog the console, and the lab network SSH and the lab PC's side. Each cable the machine file
         // names adds what it carries.
         DriverKind::Plug => {
             let mut controls =
@@ -1733,9 +1740,14 @@ mod tests {
             assert_eq!(real.who(control), Who::Driver, "{control}");
         }
         assert_eq!(real.who(Control::Link), Who::Person);
-        for control in
-            [Control::Keys, Control::Mouse, Control::Screen, Control::Linux, Control::Amt]
-        {
+        for control in [
+            Control::Button,
+            Control::Keys,
+            Control::Mouse,
+            Control::Screen,
+            Control::Linux,
+            Control::Amt,
+        ] {
             assert_eq!(real.who(control), Who::None, "{control}");
         }
         let plug = real.plug.as_ref().unwrap();
@@ -1901,6 +1913,7 @@ mod tests {
             driver_does,
             [
                 Control::Power,
+                Control::Button,
                 Control::Cord,
                 Control::Serial,
                 Control::EarlyConsole,

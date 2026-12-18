@@ -82,8 +82,8 @@ Each step has exactly one action key, and only the options that go with it.
 | `browser = "<script>"` | `engines`, `port` | Opens the page the machine serves in real browsers on the lab PC, one engine after another, and runs `script`, a `.mjs` file in the test's folder, against it. Passes when the script ends in every engine that runs; an engine the lab PC does not have, or cannot start, is skipped. See [Browser tests](#browser-tests). | peer |
 | `serial = "<text>"` | `early` | Waits for the text on the serial console, after the last text a step found. A test that booted the machine searches its whole boot; a test sharing a boot sees only what came after it started; after `power = "on"` or `"reset"`, only what the new boot printed. `early = true` says the text comes from the firmware, GRUB, or the system before its network is up or after it goes down (its last lines before a power-off): a console that starts with the network, a plug machine's netlog, never shows it, so the step needs `early-console` and a machine without it skips the test rather than waiting out its limit. | serial, or early-console with `early` |
 | `power = "on"` | | Powers the machine on. | power |
-| `power = "off"` | | Presses the power button and waits until the machine is off. Fails if it is still on at the time limit. | power |
-| `power = "button"` | | Presses the power button and goes on at once. | power |
+| `power = "off"` | | Presses the power button and waits until the machine is off. Fails if it is still on at the time limit. | button |
+| `power = "button"` | | Presses the power button and goes on at once. | button |
 | `power = "reset"` | | Presses reset. | power |
 | `power = "cut"` | | Pulls the power cord: the system gets no warning. | cord |
 | `link = "down"` or `"up"` | | Pulls or plugs in the network cable. | link |
