@@ -14,6 +14,9 @@
 
 about = "Dell PowerEdge R740, iDRAC9 Enterprise"
 driver = "redfish"
+# The network port the lab switch's cable is in, as Dukovo names it, when
+# it is not the first: the network tests run on this port.
+# net = "net1"
 
 [redfish]
 # The iDRAC's address, set in its network settings.

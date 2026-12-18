@@ -78,6 +78,9 @@ pub enum Token {
     Peer,
     /// `{machine}`: the machine's address as the lab PC reaches it.
     Machine,
+    /// `{net}`: the machine's network port that the lab network's cable is
+    /// in, as Dukovo names it (`net0`).
+    Net,
     /// `{machine-port:N}` or `{machine-udp-port:N}`: the lab PC's port
     /// that reaches the machine's port N.
     MachinePort { port: u16, udp: bool },
@@ -99,9 +102,9 @@ pub enum Token {
 
 impl Token {
     /// Whether a `run` step, on the machine, may hold it: the machine
-    /// needs only to reach the lab PC's servers.
+    /// needs only to reach the lab PC's servers, and to know its own port.
     pub fn fits_run(&self) -> bool {
-        matches!(self, Token::Peer | Token::Port(_))
+        matches!(self, Token::Peer | Token::Port(_) | Token::Net)
     }
 }
 
@@ -118,6 +121,7 @@ pub fn scan(text: &str) -> Result<Vec<(Range<usize>, Token)>, String> {
         let token = match inside {
             "peer" => Token::Peer,
             "machine" => Token::Machine,
+            "net" => Token::Net,
             "amt" => Token::Amt,
             "amt-web" => Token::AmtWeb,
             "guest-agent" => Token::GuestAgent,
@@ -154,9 +158,12 @@ pub fn scan(text: &str) -> Result<Vec<(Range<usize>, Token)>, String> {
     Ok(found)
 }
 
-/// Whether `text` holds any placeholder.
+/// Whether `text` names the lab PC's address or one of its ports, which
+/// a command on the machine reaches.
 pub fn uses_peer(text: &str) -> bool {
-    scan(text).is_ok_and(|found| !found.is_empty())
+    scan(text).is_ok_and(|found| {
+        found.iter().any(|(_, token)| matches!(token, Token::Peer | Token::Port(_)))
+    })
 }
 
 /// Whether `text` names the machine's AMT (`{amt}` or `{amt-web}`).
@@ -692,6 +699,16 @@ mod tests {
             assert!(scan(wrong).is_err(), "{wrong}");
         }
         assert!(!uses_peer("echo ${x} {target}"));
+    }
+
+    #[test]
+    fn the_machines_own_port_goes_in_a_run_step_and_reaches_no_lab_pc() {
+        let text = "ip -4 -br addr show {net}";
+        assert_eq!(scan(text).unwrap(), [(20..25, Token::Net)]);
+        assert!(Token::Net.fits_run());
+        // Naming its own port, the machine needs nothing of the lab PC's.
+        assert!(!uses_peer(text));
+        assert!(uses_peer("curl http://{peer}:{port:web}/ -o /dev/null -w {net}"));
     }
 
     #[test]

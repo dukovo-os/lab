@@ -25,6 +25,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::Error;
@@ -159,7 +160,10 @@ pub struct Running {
     /// Whether the run reached its end; see [`Running::end`].
     ended: bool,
     _lock: File,
-    _machines: Vec<File>,
+    /// The locks of the machines it still holds, by name: each goes once
+    /// the run is done with its machine ([`Running::release_machine`]),
+    /// and the rest when it ends.
+    machines: Mutex<Vec<(String, File)>>,
 }
 
 impl Running {
@@ -183,7 +187,7 @@ impl Running {
                 )));
             };
             let _ = write!(file, "{id}");
-            held_machines.push(file);
+            held_machines.push((name.to_string(), file));
         }
         let _ = write!(lock, "{}", std::process::id());
         Ok(Running {
@@ -191,7 +195,7 @@ impl Running {
             id: id.to_string(),
             ended: false,
             _lock: lock,
-            _machines: held_machines,
+            machines: Mutex::new(held_machines),
         })
     }
 
@@ -204,6 +208,13 @@ impl Running {
         };
         let _ = write!(file, "{}", self.id);
         Ok(Some(file))
+    }
+
+    /// Lets machine `name` go, once the run is done with it, so that
+    /// another run may use it while this one goes on with its others.
+    pub fn release_machine(&self, name: &str) {
+        let mut held = self.machines.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|(held_name, _)| held_name != name);
     }
 
     /// Whether `dukovo-lab stop` has asked the run to stop.
@@ -373,18 +384,7 @@ mod tests {
 
         running.end();
         assert!(!is_running(store.path(), id));
-        // A test beside this one that starts a program forks first, and
-        // until the child execs it holds a copy of every open file, the
-        // machine's lock among them, so the lock may outlive the run by
-        // that moment.
-        let let_go = (0..LOCK_TRIES * 10).any(|_| {
-            let free = machine_user(store.path(), "qemu").is_none();
-            if !free {
-                std::thread::sleep(LOCK_PAUSE);
-            }
-            free
-        });
-        assert!(let_go, "the run's end let its machine go");
+        assert!(let_go(store.path(), "qemu"), "the run's end let its machine go");
         assert!(!store.path().join("running").join(id).exists());
 
         // A detached run that broke before its end keeps what it said.
@@ -397,6 +397,40 @@ mod tests {
             fs::read_to_string(output_log(store.path(), id)).unwrap(),
             "dukovo-lab: it broke\n"
         );
+    }
+
+    /// Whether machine `name` is free, or soon is: a test beside this one
+    /// that starts a program forks first, and until the child execs it
+    /// holds a copy of every open file, a machine's lock among them, so
+    /// the lock may outlive its holder by that moment.
+    fn let_go(store: &Path, name: &str) -> bool {
+        (0..LOCK_TRIES * 10).any(|_| {
+            let free = machine_user(store, name).is_none();
+            if !free {
+                std::thread::sleep(LOCK_PAUSE);
+            }
+            free
+        })
+    }
+
+    #[test]
+    fn a_run_lets_a_machine_go_once_it_is_done_with_it_and_keeps_the_others() {
+        let store = TempDir::new("store-release");
+        let id = "20261107-153012-4f2a";
+        let running = Running::start(store.path(), id, &["fast", "slow"]).unwrap();
+        running.release_machine("fast");
+        assert!(let_go(store.path(), "fast"), "the machine it is done with is free");
+        assert_eq!(machine_user(store.path(), "slow").as_deref(), Some(id));
+        // Another run may have it now, and this one may not take it back.
+        let next = Running::start(store.path(), "20261107-153013-0000", &["fast"]).unwrap();
+        assert!(running.borrow_machine("fast").unwrap().is_none());
+        drop(next);
+        // Letting a machine go twice, or one it never held, is no harm.
+        running.release_machine("fast");
+        running.release_machine("none");
+        assert_eq!(machine_user(store.path(), "slow").as_deref(), Some(id));
+        running.end();
+        assert!(let_go(store.path(), "slow"));
     }
 
     #[test]

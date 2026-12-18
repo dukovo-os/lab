@@ -33,8 +33,11 @@ use crate::Error;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Control {
-    /// Power on, shut down, the power button, reset.
+    /// Power on and reset.
     Power,
+    /// Pressing the power button so that the system shuts itself down, as
+    /// a person's press does. A plug can only cut the power.
+    Button,
     /// Pulling the power cord: a power cut the system gets no warning of.
     Cord,
     /// Reading the serial console.
@@ -102,8 +105,9 @@ pub enum Control {
 
 impl Control {
     /// Every control, in the order lists show them.
-    pub const ALL: [Control; 22] = [
+    pub const ALL: [Control; 23] = [
         Control::Power,
+        Control::Button,
         Control::Cord,
         Control::Serial,
         Control::EarlyConsole,
@@ -131,6 +135,7 @@ impl Control {
     pub fn name(self) -> &'static str {
         match self {
             Control::Power => "power",
+            Control::Button => "button",
             Control::Cord => "cord",
             Control::Serial => "serial",
             Control::EarlyConsole => "early-console",
@@ -613,6 +618,10 @@ fn default_on_watts() -> f64 {
 /// unless its file names another.
 pub const DEFAULT_READY: &str = "Boot complete.";
 
+/// The network port that the lab network's cable is in, unless the
+/// machine file names another: Dukovo's name for the first card.
+pub const DEFAULT_NET: &str = "net0";
+
 /// The classes of machine the published performance page names.
 pub const PUBLIC_CLASSES: [&str; 5] = ["vm", "desktop", "workstation", "server", "laptop"];
 
@@ -649,6 +658,10 @@ pub struct Machine {
     pub driver: DriverKind,
     /// Text on the serial console that says the machine has booted.
     pub ready: String,
+    /// The network port that the lab network's cable is in, as Dukovo
+    /// names it: `net0` unless the machine file says otherwise. Tests
+    /// write it `{net}`.
+    pub net: String,
     pub controls: BTreeMap<Control, Who>,
     /// Whether tests run on the machine or only `ob lab canary` does.
     #[serde(skip_serializing_if = "Role::is_test")]
@@ -700,6 +713,7 @@ impl Machine {
             file: None,
             driver: DriverKind::Qemu,
             ready: DEFAULT_READY.into(),
+            net: DEFAULT_NET.into(),
             controls: driver_controls(&DriverKind::Qemu, None),
             role: Role::Test,
             pool: None,
@@ -733,6 +747,7 @@ fn driver_controls(driver: &DriverKind, plug: Option<&PlugSettings>) -> BTreeMap
         // cards and discs are a person's to handle.
         DriverKind::Amt => [
             Control::Power,
+            Control::Button,
             Control::Cord,
             Control::Serial,
             Control::EarlyConsole,
@@ -755,6 +770,7 @@ fn driver_controls(driver: &DriverKind, plug: Option<&PlugSettings>) -> BTreeMap
         // SSH and the lab PC's side, and net boot the Linux twin.
         DriverKind::Redfish => [
             Control::Power,
+            Control::Button,
             Control::Cord,
             Control::Serial,
             Control::EarlyConsole,
@@ -769,8 +785,8 @@ fn driver_controls(driver: &DriverKind, plug: Option<&PlugSettings>) -> BTreeMap
         .map(|control| (control, Who::Driver))
         .collect(),
         // The plug does power and the power cut (a hard power loss, which
-        // the system gets no warning of), netlog the console, and the lab
-        // network SSH and the lab PC's side. Each cable the machine file
+        // the system gets no warning of), but no press of the power button,
+        // netlog the console, and the lab network SSH and the lab PC's side. Each cable the machine file
         // names adds what it carries.
         DriverKind::Plug => {
             let mut controls =
@@ -813,6 +829,7 @@ struct MachineFile {
     about: String,
     driver: DriverKind,
     ready: Option<String>,
+    net: Option<String>,
     #[serde(default)]
     controls: BTreeMap<Control, Who>,
     #[serde(default)]
@@ -916,6 +933,20 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
         return Err(bad(
             "spare = true needs a pool: a spare is kept out of a run on its pool".into()
         ));
+    }
+    if let Some(net) = &file.net {
+        if file.driver == DriverKind::Qemu {
+            return Err(bad(format!(
+                "the lab's QEMU always cables {DEFAULT_NET}, so a QEMU machine has no net: remove \
+                 it from this file"
+            )));
+        }
+        if !is_network_port(net) {
+            return Err(bad(format!(
+                "net is the network port the lab's cable is in, as Dukovo names it: \"net1\", \
+                 not \"{net}\""
+            )));
+        }
     }
     let plug_settings = file.plug.as_ref().filter(|_| file.driver == DriverKind::Plug);
     let mut controls = driver_controls(&file.driver, plug_settings);
@@ -1058,6 +1089,7 @@ fn load_file(path: &Path) -> Result<Machine, Error> {
         file: Some(path.to_path_buf()),
         driver: file.driver,
         ready: file.ready.unwrap_or_else(|| DEFAULT_READY.into()),
+        net: file.net.unwrap_or_else(|| DEFAULT_NET.into()),
         controls,
         role: file.role,
         pool: file.pool,
@@ -1305,6 +1337,13 @@ pub fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `name` is a network port's name as Dukovo gives them: `net`
+/// and the card's number, from 0, as `net1`.
+fn is_network_port(name: &str) -> bool {
+    name.strip_prefix("net")
+        .is_some_and(|number| number.parse::<u16>().is_ok_and(|n| n.to_string() == number))
 }
 
 /// Picks machines by name from a comma-separated list. A canary is
@@ -1733,9 +1772,14 @@ mod tests {
             assert_eq!(real.who(control), Who::Driver, "{control}");
         }
         assert_eq!(real.who(Control::Link), Who::Person);
-        for control in
-            [Control::Keys, Control::Mouse, Control::Screen, Control::Linux, Control::Amt]
-        {
+        for control in [
+            Control::Button,
+            Control::Keys,
+            Control::Mouse,
+            Control::Screen,
+            Control::Linux,
+            Control::Amt,
+        ] {
             assert_eq!(real.who(control), Who::None, "{control}");
         }
         let plug = real.plug.as_ref().unwrap();
@@ -1901,6 +1945,7 @@ mod tests {
             driver_does,
             [
                 Control::Power,
+                Control::Button,
                 Control::Cord,
                 Control::Serial,
                 Control::EarlyConsole,
@@ -2290,6 +2335,39 @@ mod tests {
         let named = |name: &str| json.as_array().unwrap().iter().find(|m| m["name"] == name);
         assert_eq!(named("real").unwrap()["secure_boot"], true);
         assert!(named("plain").unwrap().get("secure_boot").is_none());
+    }
+
+    #[test]
+    fn a_real_machine_names_the_port_its_cable_is_in_and_a_qemu_machine_cannot() {
+        let real = |net: &str| {
+            format!(
+                "about = \"x\"\ndriver = \"amt\"\n{net}[amt]\naddress = \"10.77.0.10\"\n\
+                 password_file = \"p\"\nmac = \"aa:bb:cc:00:11:22\"\ndisk = \"S3Z5NB0K\"\n"
+            )
+        };
+        let dir = TempDir::new("machines-net");
+        dir.write("second.toml", &real("net = \"net1\"\n"));
+        dir.write("first.toml", &real(""));
+        let machines = load(dir.path()).unwrap();
+        let net = |name: &str| machines.iter().find(|m| m.name == name).unwrap().net.clone();
+        assert_eq!([net("second"), net("first"), net("qemu")], ["net1", "net0", "net0"]);
+
+        for (text, complaint) in [
+            (real("net = \"eth1\"\n"), "not \"eth1\""),
+            (real("net = \"net01\"\n"), "not \"net01\""),
+            (real("net = \"net\"\n"), "not \"net\""),
+            (
+                "about = \"x\"\ndriver = \"qemu\"\nnet = \"net0\"\n".to_string(),
+                "a QEMU machine has no net",
+            ),
+        ] {
+            let dir = TempDir::new("machines-net-bad");
+            dir.write("box.toml", &text);
+            let Err(Error::Usage(message)) = load(dir.path()) else {
+                panic!("{text} should not load");
+            };
+            assert!(message.contains(complaint), "{message}");
+        }
     }
 
     #[test]

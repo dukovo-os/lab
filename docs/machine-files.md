@@ -43,6 +43,7 @@ is the same with an HDMI capture stick, a CH9329 cable and a serial cable.
 | `spare` | no | `true` keeps the machine out of a run on its pool, which uses it to run failed tests again (below). Needs `pool`. |
 | `secure_boot` | no | `true` for a machine that tests Secure Boot (below). Default `false`. |
 | `ready` | no | The serial console line that says the machine has booted. Default `Boot complete.` |
+| `net` | no | The network port the lab network's cable is in, as Dukovo names it: `net0` (the default), `net1` and so on. Tests name it `{net}`, so a server cabled to its second port runs the network tests on that port. A QEMU machine has none: the lab's QEMU always cables `net0`. |
 | `[public]` | no | What the published performance page says about the machine (below). |
 | `[controls]` | no | Who does each control (below). |
 | `[qemu]` | no | A QEMU machine's hardware (below). |
@@ -110,8 +111,10 @@ role = "canary"
 
 ## Controls
 
-A control is a way the lab acts on a machine: `power`, `cord` (pulling
-the power cord), `serial`, `early-console` (the console from the moment
+A control is a way the lab acts on a machine: `power` (on and reset),
+`button` (a press of the power button that the system answers by
+shutting down, which `power = "off"` and `power = "button"` need),
+`cord` (pulling the power cord), `serial`, `early-console` (the console from the moment
 the machine powers on: the firmware's, GRUB's and the kernel's first and
 last lines, as a serial cable gives; a console that starts with the
 network, as netlog does, has none of them), `link` (the network cable),
@@ -156,9 +159,9 @@ What each driver does by itself:
 | Driver | Controls |
 | --- | --- |
 | `qemu` | All of them but `amt`. |
-| `amt` | `power`, `cord` (AMT's hard off, which the system gets no warning of), `serial` and `early-console` (AMT's Serial-over-LAN, or the serial cable the machine file names, either of which carries the firmware's and GRUB's lines too), `keys`, `mouse` and `screen` (AMT's remote screen), `ssh`, `linux`, `peer` and `amt`. Cables, sticks, cards and discs (`link`, `usb`, `card`, `sd`, `disc`, `burner`, `floppy`, `cf`) can be handed to a person; `attack` is not done on real machines yet. |
-| `redfish` | `power`, `cord` (the BMC's force off, which the system gets no warning of), `serial` and `early-console` (IPMI Serial-over-LAN, or the serial cable the machine file names, either of which carries the firmware's and GRUB's lines too), `keys`, `mouse` and `screen` (a Dell iDRAC's VNC server; a file for another BMC sets them to `none`), `ssh`, `linux` and `peer`. Cables, sticks, cards and discs can be handed to a person; `amt` and `attack` are not done on a server. |
-| `plug` | `power` (the plug switches the machine on, and a reset is the plug off and on again; the power button and a graceful `off` are not available), `cord` (the plug off: a hard power loss the system gets no warning of), `serial` (the console over netlog, which starts once the network is up and stops when it goes down, or over the serial cable the file names), `ssh` and `peer`. Each cable the file names adds controls: `plug.serial` adds `early-console` and `linux`, `plug.capture` adds `screen`, and `plug.hid` adds `keys` and `mouse`. Without its cable, each of these stays `none`, as does `amt`. Cables, sticks, cards and discs can be handed to a person. |
+| `amt` | `power`, `button`, `cord` (AMT's hard off, which the system gets no warning of), `serial` and `early-console` (AMT's Serial-over-LAN, or the serial cable the machine file names, either of which carries the firmware's and GRUB's lines too), `keys`, `mouse` and `screen` (AMT's remote screen), `ssh`, `linux`, `peer` and `amt`. Cables, sticks, cards and discs (`link`, `usb`, `card`, `sd`, `disc`, `burner`, `floppy`, `cf`) can be handed to a person; `attack` is not done on real machines yet. |
+| `redfish` | `power`, `button` (Redfish's graceful shutdown), `cord` (the BMC's force off, which the system gets no warning of), `serial` and `early-console` (IPMI Serial-over-LAN, or the serial cable the machine file names, either of which carries the firmware's and GRUB's lines too), `keys`, `mouse` and `screen` (a Dell iDRAC's VNC server; a file for another BMC sets them to `none`), `ssh`, `linux` and `peer`. Cables, sticks, cards and discs can be handed to a person; `amt` and `attack` are not done on a server. |
+| `plug` | `power` (the plug switches the machine on, and a reset is the plug off and on again), but not `button`: the plug cannot ask the system to shut down, so tests that press the power button are skipped, `cord` (the plug off: a hard power loss the system gets no warning of), `serial` (the console over netlog, which starts once the network is up and stops when it goes down, or over the serial cable the file names), `ssh` and `peer`. Each cable the file names adds controls: `plug.serial` adds `early-console` and `linux`, `plug.capture` adds `screen`, and `plug.hid` adds `keys` and `mouse`. Without its cable, each of these stays `none`, as does `amt`. Cables, sticks, cards and discs can be handed to a person. |
 
 ## QEMU hardware
 
