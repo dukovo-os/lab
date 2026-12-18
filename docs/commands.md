@@ -226,7 +226,8 @@ unfinished tests twice.
 
 A test that fails (not one that errors or is skipped) is run once more
 before the run ends: on another machine of its pool, a spare
-(`spare = true`) first, else on the same machine on a fresh boot. results.json
+(`spare = true`) first, once all the pool's machines are done, else on
+the same machine on a fresh boot, as soon as its own tests are done. results.json
 keeps the first try as the result and records the second beside it as
 `rerun` (its machine, result, reason, time and log, in `logs/<machine>/rerun/`),
 so counts and findings read only the first. A failure whose rerun passes is
@@ -241,7 +242,11 @@ changes neither the run's results nor its exit status. Scheduled runs
 send their notice without it.
 
 A machine runs one run at a time. When a picked machine is busy with
-another run, `run` exits 4 and runs nothing.
+another run, `run` exits 4 and runs nothing. A run lets each machine go
+as soon as it is done with it, so another run may use a fast machine
+while this one waits on a slow one: a machine named on its own once its
+tests and their reruns end, a pool's machines once the pool's tests and
+reruns end.
 
 `--linux` names the folder of a Linux kit: `kit.toml` and the kernel and
 initramfs it names, which performance tests' `bench` and `measure` steps

@@ -454,6 +454,21 @@ impl Driver for FakeMachine {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 (Some(0), String::new())
             }
+            // Waits, on any machine but `fast`, until the run has let the
+            // machine `fast` go, as another run would find it.
+            "outlast fast" if self.name == "fast" => (Some(0), "free\n".into()),
+            "outlast fast" => {
+                let runs = self.logs.ancestors().find(|path| path.ends_with("runs")).unwrap();
+                let store = runs.parent().unwrap();
+                let free = (0..500).any(|_| {
+                    let free = crate::store::machine_user(store, "fast").is_none();
+                    if !free {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    free
+                });
+                (Some(0), if free { "free\n" } else { "held\n" }.into())
+            }
             // Says what it was given on its input, as a command a test
             // hands a file's text to does with it.
             "cat" => (Some(0), input.unwrap_or_default().to_string()),
@@ -3341,4 +3356,25 @@ fn a_run_step_names_the_port_the_machine_file_says_its_cable_is_in() {
         let log = fs::read_to_string(bundle.join(result.log.as_ref().unwrap())).unwrap();
         assert!(log.contains(&format!("reached {net}")), "{machine}: {log}");
     }
+}
+
+#[test]
+fn a_machine_named_on_its_own_is_let_go_when_its_tests_and_reruns_end() {
+    let setting = setting_with(&[
+        FLIP,
+        (
+            "features/outlast.toml",
+            "about = \"outlasts fast\"\ntime = \"1m\"\n[[step]]\nrun = \"outlast fast\"\nexpect = \"free\"\n",
+        ),
+    ]);
+    let fast = named(&setting, "fast");
+    let slow = named(&setting, "slow");
+    let (done, results, _) = run_with_reruns(&setting, vec![&fast, &slow], Vec::new(), true);
+    // The slow machine saw the fast one free while its own run went on.
+    let outlast = results.iter().find(|r| r.machine == "slow" && r.test == "features/outlast");
+    assert_eq!(outlast.unwrap().result, Outcome::Pass, "{results:?}");
+    // The failure was run again on its own machine before it was let go.
+    let flip = results.iter().find(|r| r.result == Outcome::Fail).unwrap();
+    assert_eq!(flip.rerun.as_ref().map(|rerun| rerun.machine.as_str()), Some(&*flip.machine));
+    assert!(done.bundle.join(format!("logs/{}/rerun", flip.machine)).is_dir());
 }

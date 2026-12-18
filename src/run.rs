@@ -431,6 +431,33 @@ pub fn run(
     };
     let queues: Vec<Queue<'_>> =
         request.pools.iter().map(|pool| Queue::new(pool, request, &shared)).collect();
+    // Each machine's number, which its sockets' folder is named by:
+    // socket paths must stay short. A pool's spares are numbered too,
+    // as reruns borrow them.
+    let mut numbers: BTreeMap<&str, usize> = BTreeMap::new();
+    let spares = request.pools.iter().flat_map(|pool| pool.spares.iter().copied());
+    for machine in every.iter().copied().chain(spares) {
+        let next = numbers.len();
+        numbers.entry(&machine.name).or_insert(next);
+    }
+    let number = |machine: &Machine| numbers.get(machine.name.as_str()).copied().unwrap_or(0);
+    let setup = |machine: &Machine| Setup {
+        image: image.clone(),
+        logs: bundle.logs(&machine.name),
+        work: work.join(&machine.name),
+        sockets: sockets.join(number(machine).to_string()),
+        key: request.key.clone(),
+        redteam: request.redteam.clone(),
+        ob: request.ob.clone(),
+        secure_boot: machine.secure_boot,
+        stop: stop.clone(),
+    };
+    let rerun_setup = |machine: &Machine| Setup {
+        logs: bundle.logs(&format!("{}/rerun", machine.name)),
+        work: work.join(&machine.name).join("rerun"),
+        sockets: sockets.join(format!("rerun-{}", number(machine))),
+        ..setup(machine)
+    };
     let results: Vec<ResultRecord> = std::thread::scope(|scope| {
         // Ends the watcher below however this ends, a worker's panic too,
         // or the scope would wait for it for ever.
@@ -445,25 +472,15 @@ pub fn run(
                 std::thread::sleep(Duration::from_millis(200));
             }
         });
-        let setup = |index: usize, machine: &Machine| Setup {
-            image: image.clone(),
-            logs: bundle.logs(&machine.name),
-            work: work.join(&machine.name),
-            // By number, not name: socket paths must stay short.
-            sockets: sockets.join(index.to_string()),
-            key: request.key.clone(),
-            redteam: request.redteam.clone(),
-            ob: request.ob.clone(),
-            secure_boot: machine.secure_boot,
-            stop: stop.clone(),
-        };
-        let shared = &shared;
+        let (setup, rerun_setup, shared) = (&setup, &rerun_setup, &shared);
+        let rerun = request.rerun;
+        // A machine named on its own runs its failures again as soon as
+        // its tests end, on the same machine, and is let go then: another
+        // run may use it while this one goes on with slower machines.
         let mut workers: Vec<_> = request
             .machines
             .iter()
-            .enumerate()
-            .map(|(index, &machine)| {
-                let setup = setup(index, machine);
+            .map(|&machine| {
                 let tests: Vec<&Test> = request
                     .tests
                     .iter()
@@ -475,36 +492,47 @@ pub fn run(
                             .is_none_or(|resume| resume.has_left(&machine.name, &test.id))
                     })
                     .collect();
-                scope.spawn(move || run_machine(machine, &tests, setup, shared, start))
+                scope.spawn(move || {
+                    let mut results = run_machine(machine, &tests, setup(machine), shared, start);
+                    if rerun && !shared.stop.requested() {
+                        rerun_failures(&mut results, request, shared, rerun_setup, start);
+                    }
+                    shared.running.release_machine(&machine.name);
+                    results
+                })
             })
             .collect();
-        let mut index = request.machines.len();
+        // A pool's failures go to its other machines, so its machines are
+        // let go once every one of them is done and the reruns with them.
         for (pool, queue) in request.pools.iter().zip(&queues) {
-            for &machine in &pool.members {
-                let setup = setup(index, machine);
-                index += 1;
-                workers.push(
-                    scope.spawn(move || run_pool_machine(machine, queue, setup, shared, start)),
-                );
-            }
+            workers.push(scope.spawn(move || {
+                let members: Vec<_> = pool
+                    .members
+                    .iter()
+                    .map(|&machine| {
+                        scope.spawn(move || {
+                            run_pool_machine(machine, queue, setup(machine), shared, start)
+                        })
+                    })
+                    .collect();
+                let mut results: Vec<ResultRecord> = members
+                    .into_iter()
+                    .flat_map(|member| member.join().expect("a machine's worker panicked"))
+                    .collect();
+                results.extend(queue.finish(shared));
+                if rerun && !shared.stop.requested() {
+                    rerun_failures(&mut results, request, shared, rerun_setup, start);
+                }
+                for machine in &pool.members {
+                    shared.running.release_machine(&machine.name);
+                }
+                results
+            }));
         }
-        let mut results: Vec<ResultRecord> = workers
+        workers
             .into_iter()
             .flat_map(|worker| worker.join().expect("a machine's worker panicked"))
-            .collect();
-        for queue in &queues {
-            results.extend(queue.finish(shared));
-        }
-        if request.rerun && !stop.requested() {
-            let rerun_setup = |index: usize, machine: &Machine| Setup {
-                logs: bundle.logs(&format!("{}/rerun", machine.name)),
-                work: work.join(&machine.name).join("rerun"),
-                sockets: sockets.join(format!("rerun-{index}")),
-                ..setup(index, machine)
-            };
-            rerun_failures(&mut results, request, shared, &rerun_setup, start);
-        }
-        results
+            .collect()
     });
     let _ = fs::remove_dir_all(&work);
     let _ = fs::remove_dir_all(&sockets);
@@ -667,17 +695,18 @@ struct RerunGroup<'a> {
     jobs: Vec<(usize, &'a Test)>,
 }
 
-/// Runs each test that failed once more, once every machine is done, and
-/// records the second try beside the first. A test of a pool goes to
-/// another of its machines, a spare first; a test of a machine named on
-/// its own, and of a pool with no other machine, goes to the same machine
-/// on a fresh boot. Errors are not rerun: they say the lab broke, not that
-/// Dukovo did.
+/// Runs each test of `results` that failed once more, and records the
+/// second try beside the first: those of a machine named on its own once
+/// its tests are done, those of a pool once all its machines are. A test
+/// of a pool goes to another of its machines, a spare first; a test of a
+/// machine named on its own, and of a pool with no other machine, goes to
+/// the same machine on a fresh boot. Errors are not rerun: they say the
+/// lab broke, not that Dukovo did.
 fn rerun_failures(
     results: &mut [ResultRecord],
     request: &Request<'_>,
     shared: &Shared<'_>,
-    setup: &dyn Fn(usize, &Machine) -> Setup,
+    setup: &dyn Fn(&Machine) -> Setup,
     start: &StartDriver,
 ) {
     // A spare this run borrowed holds its lock until the reruns are done.
@@ -700,13 +729,12 @@ fn rerun_failures(
     let reruns: Vec<(usize, Rerun)> = std::thread::scope(|scope| {
         let workers: Vec<_> = groups
             .into_values()
-            .enumerate()
-            .map(|(number, RerunGroup { machine, jobs })| {
+            .map(|RerunGroup { machine, jobs }| {
                 let jobs: Vec<(usize, &Test, &str)> = jobs
                     .into_iter()
                     .map(|(index, test)| (index, test, results[index].machine.as_str()))
                     .collect();
-                let setup = setup(number, machine);
+                let setup = setup(machine);
                 scope.spawn(move || rerun_on(machine, &jobs, setup, shared, start))
             })
             .collect();
@@ -733,12 +761,12 @@ fn rerun_machine<'a>(
     }
     let pool = request.pools.iter().find(|pool| pool.members.iter().any(|m| m.name == first))?;
     for &spare in &pool.spares {
-        // One named on its own is this run's already.
-        let named = request.machines.iter().any(|machine| machine.name == spare.name);
-        let held = borrowed.iter().any(|(name, _)| *name == spare.name);
-        if named || held {
+        if borrowed.iter().any(|(name, _)| *name == spare.name) {
             return Some(spare);
         }
+        // Borrowed like any other, even one this run named on its own: it
+        // may be running its own tests still, or another run may have it
+        // now that this run let it go.
         if let Ok(Some(lock)) = shared.running.borrow_machine(&spare.name) {
             borrowed.push((&spare.name, lock));
             return Some(spare);
