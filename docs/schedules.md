@@ -128,6 +128,23 @@ or, for `run --notify`, to standard error and a detached run's
 dukovo-lab notify --test
 ```
 
+## A report that never fails
+
+Dukovo's preset `dukui-speed` reports DukUI's speed rows, as a log of
+times, and holds none to a budget: a slow step is never a failure, so a
+schedule for it shows only what the machine measured. It runs on a
+machine with a screen that the lab can type at, and skips a
+machine without one. Make its schedule as any other, naming the machines
+that report, and pause it until the report is wanted:
+
+```sh
+dukovo-lab schedule save dukui-speed --preset dukui-speed --machine <machine>,<machine> --at 03:00 --hold
+dukovo-lab schedule pause dukui-speed
+```
+
+A paused schedule starts nothing at its time, and `schedule resume` turns
+it on again.
+
 ## The timer
 
 A systemd timer on the lab PC runs `dukovo-lab schedule tick` each
