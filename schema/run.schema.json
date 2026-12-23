@@ -55,6 +55,8 @@
       "properties": {
         "with_person": { "type": "boolean" },
         "linux": { "type": "string" },
+        "kits": { "description": "The folders of the further Linux kits (--kit), by name.", "type": "object", "additionalProperties": { "type": "string" } },
+        "redteam": { "type": "string" },
         "fonts": { "type": "string" },
         "browsers": { "type": "string" },
         "stick": { "type": "string" },
@@ -64,6 +66,35 @@
     },
     "linux_kit": {
       "description": "The Linux kit the run was given (--linux), recorded when the run started; left out of runs without one and of runs from before it was recorded.",
+      "$ref": "#/$defs/linux_kit"
+    },
+    "named_kits": {
+      "description": "The further Linux kits the run was given (--kit), by name; left out of runs without any.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+      "additionalProperties": { "$ref": "#/$defs/linux_kit" }
+    },
+    "stopped": { "description": "Whether dukovo-lab stop cut the run short.", "type": "boolean" },
+    "summary": {
+      "description": "Counts of results, once the run has ended.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["passed", "failed", "skipped", "errors"],
+          "additionalProperties": false,
+          "properties": {
+            "passed": { "type": "integer", "minimum": 0 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "skipped": { "type": "integer", "minimum": 0 },
+            "errors": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "linux_kit": {
       "type": "object",
       "required": ["id", "about"],
       "additionalProperties": false,
@@ -98,24 +129,6 @@
           ]
         }
       }
-    },
-    "stopped": { "description": "Whether dukovo-lab stop cut the run short.", "type": "boolean" },
-    "summary": {
-      "description": "Counts of results, once the run has ended.",
-      "oneOf": [
-        { "type": "null" },
-        {
-          "type": "object",
-          "required": ["passed", "failed", "skipped", "errors"],
-          "additionalProperties": false,
-          "properties": {
-            "passed": { "type": "integer", "minimum": 0 },
-            "failed": { "type": "integer", "minimum": 0 },
-            "skipped": { "type": "integer", "minimum": 0 },
-            "errors": { "type": "integer", "minimum": 0 }
-          }
-        }
-      ]
     }
   }
 }

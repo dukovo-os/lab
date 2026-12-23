@@ -19,6 +19,7 @@
 //! schema/results.schema.json; `schema` in each file is their version,
 //! raised whenever a field changes meaning or goes away.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
@@ -73,6 +74,9 @@ pub struct RunRecord {
     /// before it was recorded have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_kit: Option<LinuxKitRecord>,
+    /// The further Linux kits (`--kit`) the run was given, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_kits: BTreeMap<String, LinuxKitRecord>,
     /// Counts of results, once the run has ended.
     pub summary: Option<Summary>,
     /// Whether `dukovo-lab stop` cut the run short; the tests it did not
@@ -99,6 +103,9 @@ pub struct RunOptions {
     pub with_person: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux: Option<String>,
+    /// The folders of the further Linux kits (`--kit`), by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kits: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redteam: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +351,7 @@ mod tests {
             resumes: None,
             options: None,
             linux_kit: None,
+            named_kits: BTreeMap::new(),
         };
         let bundle = Bundle::create(store.path(), record.clone()).unwrap();
         let path = store.path().join("runs/2026-11-07").join(&id).join("run.json");
@@ -379,6 +387,7 @@ mod tests {
             resumes: None,
             options: None,
             linux_kit: Some(LinuxKitRecord { id: "c0ffee".into(), about }),
+            named_kits: BTreeMap::new(),
         };
         let about = KitAbout {
             distribution: "Ubuntu 26.04 LTS".into(),
@@ -398,6 +407,16 @@ mod tests {
                 json["linux_kit"]["about"].is_null(),
                 record.linux_kit.unwrap().about.is_none()
             );
+            assert!(!text.contains("named_kits"), "{text}");
         }
+
+        let mut named = record("20261107-153012-0003", None);
+        named.named_kits =
+            [("desktop".into(), LinuxKitRecord { id: "decaf".into(), about: None })].into();
+        let bundle = Bundle::create(store.path(), named.clone()).unwrap();
+        let text = fs::read_to_string(bundle.dir().join("run.json")).unwrap();
+        assert_eq!(serde_json::from_str::<RunRecord>(&text).unwrap(), named);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["named_kits"]["desktop"]["id"], "decaf");
     }
 }

@@ -18,6 +18,11 @@
 //! is another Linux, whose boots start afresh. A boot at another clock
 //! (Dukovo's ADR 0557) is left out, as its times say nothing about this
 //! one's.
+//!
+//! A run may boot several kits (`--kit`), which take turns on a machine, so
+//! a file keeps the latest boots of each kit name, and one kit's boots never
+//! push out another's. A rebuilt kit keeps its name, so its old boots age
+//! out.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,7 +37,7 @@ use crate::hash::{self, Hasher, Sha256};
 /// of: enough that one boot that ran fast or slow does not move it.
 pub const BOOTS: usize = 5;
 
-/// How many boots a machine's file keeps, of every kit: the latest.
+/// How many boots a machine's file keeps under each kit name: the latest.
 const KEPT: usize = 20;
 
 /// One boot of a machine's Linux twin.
@@ -42,6 +47,9 @@ pub struct Boot {
     pub run: String,
     /// The kit, by [`kit_id`].
     pub kit: String,
+    /// The name `--kit` gave the kit; none for `--linux`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Each row's time in nanoseconds, the fastest the boot printed.
     pub rows: BTreeMap<String, f64>,
 }
@@ -76,9 +84,7 @@ pub fn record(store: &Path, machine: &str, boot: Boot) -> Result<Held, String> {
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     boots.push(boot);
-    if boots.len() > KEPT {
-        boots.drain(..boots.len() - KEPT);
-    }
+    trim(&mut boots);
     let held = median(&boots);
     let text = serde_json::to_string_pretty(&boots).expect("boots always serialize");
     let written = path
@@ -90,6 +96,23 @@ pub fn record(store: &Path, machine: &str, boot: Boot) -> Result<Held, String> {
         })
         .map_err(|err| format!("keeping the twin's boot in {}: {err}", path.display()));
     written.map(|()| held)
+}
+
+/// Drops all but the latest [`KEPT`] boots of each kit name from `boots`
+/// (oldest first).
+fn trim(boots: &mut Vec<Boot>) {
+    let mut newer: BTreeMap<Option<String>, usize> = BTreeMap::new();
+    let mut kept: Vec<Boot> = std::mem::take(boots)
+        .into_iter()
+        .rev()
+        .filter(|boot| {
+            let count = newer.entry(boot.name.clone()).or_default();
+            *count += 1;
+            *count <= KEPT
+        })
+        .collect();
+    kept.reverse();
+    *boots = kept;
 }
 
 fn file(store: &Path, machine: &str) -> PathBuf {
@@ -143,6 +166,7 @@ mod tests {
         Boot {
             run: run.into(),
             kit: kit.into(),
+            name: None,
             rows: rows.iter().map(|&(name, ns)| (name.to_string(), ns)).collect(),
         }
     }
@@ -206,6 +230,25 @@ mod tests {
         assert_eq!(boots.len(), KEPT);
         assert_eq!(boots[0].run, "r3");
         assert!(!store.join("twins/m.json.partial").exists());
+    }
+
+    #[test]
+    fn kits_that_take_turns_do_not_push_each_other_out() {
+        let dir = TempDir::new("twins-turns");
+        let store = dir.path();
+        let desktop =
+            |run: &str| Boot { name: Some("desktop".into()), ..boot(run, "d", &[("events", 2.0)]) };
+        for run in 0..BOOTS {
+            record(store, "m", desktop(&format!("d{run}"))).unwrap();
+        }
+        for run in 0..KEPT + 3 {
+            record(store, "m", boot(&format!("r{run}"), "k", &[("events", 1.0)])).unwrap();
+        }
+        let held = record(store, "m", desktop("d5")).unwrap();
+        assert_eq!(held.runs, ["d1", "d2", "d3", "d4", "d5"]);
+        let text = fs::read_to_string(store.join("twins/m.json")).unwrap();
+        let boots: Vec<Boot> = serde_json::from_str(&text).unwrap();
+        assert_eq!(boots.len(), KEPT + BOOTS + 1);
     }
 
     #[test]

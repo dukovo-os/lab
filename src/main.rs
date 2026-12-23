@@ -65,7 +65,7 @@ mod zone;
 #[cfg(test)]
 mod testing;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -145,6 +145,8 @@ Options for run:
   --image <file>   The image under test (from `ob image --lab`)
   --linux <dir>    The Linux kit performance tests hold Dukovo to (`ob lab`
                    builds it in out/lab-linux)
+  --kit <name=dir> A further Linux kit, for the performance tests whose kit
+                   key names it; may be given more than once
   --redteam <dir>  The red-team kit, the Linux that tests with attacker =
                    \"linux\" attack from (`ob lab redteam-kit` builds it)
   --fonts <dir>    The console's PSF fonts, for steps that read the screen
@@ -243,6 +245,8 @@ struct Arguments {
     image: Option<PathBuf>,
     /// The Linux kit performance tests hold Dukovo to.
     linux: Option<PathBuf>,
+    /// Further Linux kits, by name.
+    kits: BTreeMap<String, PathBuf>,
     /// The red-team kit, the attacker's Linux.
     redteam: Option<PathBuf>,
     /// The console's fonts, for reading the screen.
@@ -347,6 +351,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, Error> {
             "--store" => arguments.store = Some(value("--store")?.into()),
             "--image" => arguments.image = Some(value("--image")?.into()),
             "--linux" => arguments.linux = Some(value("--linux")?.into()),
+            "--kit" => {
+                let (name, dir) = named_kit(&value("--kit")?)?;
+                if arguments.kits.insert(name.clone(), dir).is_some() {
+                    return Err(Error::Usage(format!("--kit names \"{name}\" twice")));
+                }
+            }
             "--redteam" => arguments.redteam = Some(value("--redteam")?.into()),
             "--fonts" => arguments.fonts = Some(value("--fonts")?.into()),
             "--browsers" => arguments.browsers = Some(value("--browsers")?.into()),
@@ -944,6 +954,16 @@ fn run_tests(arguments: &Arguments) -> Result<u8, Error> {
         Some(dir) => Some(bench::Kit::read(dir).map_err(Error::Usage)?),
         None => None,
     };
+    // Without a named kit, the performance tests that want it skip.
+    let kits = options
+        .kits
+        .iter()
+        .map(|(name, dir)| {
+            let folder = PathBuf::from(dir);
+            let kit = read_named_kit(name, &folder)?;
+            Ok((name.clone(), run::NamedKit { folder, kit }))
+        })
+        .collect::<Result<_, Error>>()?;
     // Without a red-team kit, tests that attack from Linux skip.
     let redteam_folder = options.redteam.as_deref().map(PathBuf::from);
     let redteam = match &redteam_folder {
@@ -1009,6 +1029,7 @@ fn run_tests(arguments: &Arguments) -> Result<u8, Error> {
         with_person: options.with_person,
         linux,
         linux_folder,
+        kits,
         redteam,
         redteam_folder,
         fonts,
@@ -1037,6 +1058,24 @@ fn run_tests(arguments: &Arguments) -> Result<u8, Error> {
         summary if summary.failed > 0 => 1,
         _ => 0,
     })
+}
+
+/// `--kit`'s NAME=DIR.
+fn named_kit(value: &str) -> Result<(String, PathBuf), Error> {
+    match value.split_once('=') {
+        Some((name, dir)) if machines::is_plain_name(name) && !dir.is_empty() => {
+            Ok((name.into(), dir.into()))
+        }
+        _ => Err(Error::Usage(format!(
+            "--kit {value}: give NAME=DIR, NAME in lower-case letters, digits and dashes"
+        ))),
+    }
+}
+
+/// Reads the kit `--kit` names `name` from `dir`.
+fn read_named_kit(name: &str, dir: &Path) -> Result<bench::Kit, Error> {
+    bench::Kit::read(dir)
+        .map_err(|why| Error::Usage(format!("--kit {name}={}: {why}", dir.display())))
 }
 
 /// The tests and machines the command line names, with its options.
@@ -1077,6 +1116,11 @@ fn pick_requested<'a>(
     let options = bundle::RunOptions {
         with_person: arguments.with_person,
         linux: given(&arguments.linux),
+        kits: arguments
+            .kits
+            .iter()
+            .map(|(name, dir)| (name.clone(), dir.display().to_string()))
+            .collect(),
         redteam: given(&arguments.redteam),
         fonts: given(&arguments.fonts),
         browsers: given(&arguments.browsers),
@@ -1119,8 +1163,11 @@ fn pick_unfinished<'a>(
     let given = |now: &Option<PathBuf>, before: &Option<String>| {
         now.as_ref().map(|path| path.display().to_string()).or_else(|| before.clone())
     };
+    let mut kits = first.kits.clone();
+    kits.extend(arguments.kits.iter().map(|(name, dir)| (name.clone(), dir.display().to_string())));
     let options = bundle::RunOptions {
         with_person: first.with_person || arguments.with_person,
+        kits,
         linux: given(&arguments.linux, &first.linux),
         redteam: given(&arguments.redteam, &first.redteam),
         fonts: given(&arguments.fonts, &first.fonts),
@@ -1721,6 +1768,26 @@ mod tests {
 
     fn parse_line(line: &str) -> Result<Arguments, Error> {
         parse(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn a_kit_is_given_as_a_name_and_its_folder() {
+        let line = |args: &[&str]| parse(args.iter().map(|arg| (*arg).to_string()));
+        let arguments =
+            line(&["run", "--kit", "desktop=/a=b", "--kit", "gtk-2=kits/gtk"]).ok().unwrap();
+        assert_eq!(arguments.kits["desktop"], PathBuf::from("/a=b"));
+        assert_eq!(arguments.kits["gtk-2"], PathBuf::from("kits/gtk"));
+        for bad in [&["desktop"][..], &["=dir"], &["desktop="], &["Desk=dir"], &["a=x", "a=y"]] {
+            let args: Vec<&str> = bad.iter().flat_map(|value| ["--kit", value]).collect();
+            let Err(Error::Usage(why)) = line(&args) else {
+                panic!("{bad:?} should not parse");
+            };
+            assert!(why.starts_with("--kit "), "{why}");
+        }
+        let Err(Error::Usage(why)) = read_named_kit("desktop", Path::new("/nonexistent")) else {
+            panic!("a folder without a kit.toml should not read");
+        };
+        assert!(why.starts_with("--kit desktop=/nonexistent: "), "{why}");
     }
 
     #[test]

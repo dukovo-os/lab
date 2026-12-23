@@ -617,6 +617,7 @@ mod tests {
             resumes: None,
             options: None,
             linux_kit: None,
+            named_kits: Default::default(),
         }
     }
 

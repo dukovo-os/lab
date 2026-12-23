@@ -116,6 +116,13 @@ const HEALTH_TIME: Duration = Duration::from_secs(30);
 /// Why a `bench` step cannot run.
 pub const NO_KIT: &str = "this step holds Dukovo to Linux, and the run was given no Linux kit: `ob lab` builds one and passes it with --linux";
 
+/// Why a `bench` step cannot run in a test whose twin boots the kit `name`.
+fn no_named_kit(name: &str) -> String {
+    format!(
+        "this step holds Dukovo to the Linux kit \"{name}\", and the run was given no kit of that name: pass it with --kit {name}=DIR"
+    )
+}
+
 /// Why a step that reads the screen's text is skipped.
 pub const NO_FONTS: &str = "this step reads the screen, and the run was given no console fonts: `ob lab` passes Dukovo's with --fonts";
 
@@ -251,6 +258,8 @@ pub struct Request<'a> {
     pub linux: Option<Kit>,
     /// The folder the Linux kit was read from, for run.json.
     pub linux_folder: Option<PathBuf>,
+    /// Further Linux kits, by the name a test's `kit` gives.
+    pub kits: BTreeMap<String, NamedKit>,
     /// The Linux the attacker boots from for tests that attack with
     /// `attacker = "linux"`, when given.
     pub redteam: Option<RedteamKit>,
@@ -285,6 +294,20 @@ pub struct Request<'a> {
     pub id: Option<String>,
 }
 
+/// A further Linux kit and the folder it was read from.
+pub struct NamedKit {
+    pub folder: PathBuf,
+    pub kit: Kit,
+}
+
+/// A Linux kit a test's twin may boot.
+struct TwinKit<'a> {
+    kit: &'a Kit,
+    /// The kit's identity, which [`twins`] keeps its boots by; none when
+    /// its files could not be read, and then each run's boot stands alone.
+    id: Option<String>,
+}
+
 /// How a run went.
 pub struct Ended {
     /// The run's id.
@@ -301,11 +324,8 @@ struct Shared<'a> {
     stop: &'a Stop,
     with_person: bool,
     password: Option<&'a str>,
-    linux: Option<&'a Kit>,
-    /// The Linux kit's identity, which [`twins`] keeps its boots by; none
-    /// when its files could not be read, and then each run's boot stands
-    /// alone.
-    linux_id: Option<&'a str>,
+    /// The Linux kits, by name; `--linux`'s has none.
+    linux: BTreeMap<Option<&'a str>, TwinKit<'a>>,
     /// The store, which keeps each machine's twin boots from run to run.
     store: &'a Path,
     redteam: Option<&'a RedteamKit>,
@@ -342,7 +362,18 @@ pub fn run(
         .collect();
     let names: Vec<&str> = every.iter().map(|machine| machine.name.as_str()).collect();
     let running = Running::start(&request.store, &id, &names)?;
-    let linux_id = request.linux.as_ref().and_then(|kit| twins::kit_id(kit).ok());
+    let linux: BTreeMap<Option<&str>, TwinKit<'_>> = request
+        .linux
+        .iter()
+        .map(|kit| (None, kit))
+        .chain(request.kits.iter().map(|(name, named)| (Some(name.as_str()), &named.kit)))
+        .map(|(name, kit)| (name, TwinKit { kit, id: twins::kit_id(kit).ok() }))
+        .collect();
+    // A kit whose files cannot be read has no identity to record: the
+    // twin's boot says why it cannot be used.
+    let kit_record = |twin: &TwinKit<'_>| {
+        twin.id.as_ref().map(|id| LinuxKitRecord { id: id.clone(), about: twin.kit.about.clone() })
+    };
     let record = RunRecord {
         schema: SCHEMA,
         id: id.clone(),
@@ -374,6 +405,11 @@ pub fn run(
         options: Some(RunOptions {
             with_person: request.with_person,
             linux: given(request.linux_folder.as_deref()),
+            kits: request
+                .kits
+                .iter()
+                .map(|(name, named)| (name.clone(), named.folder.display().to_string()))
+                .collect(),
             redteam: given(request.redteam_folder.as_deref()),
             fonts: given(request.fonts_folder.as_deref()),
             browsers: given(request.browsers.as_deref()),
@@ -381,13 +417,11 @@ pub fn run(
             dvd: given(request.dvd.as_deref()),
             ob: given(request.ob.as_deref()),
         }),
-        // A kit whose files cannot be read has no identity to record: the
-        // twin's boot says why it cannot be used.
-        linux_kit: request
-            .linux
-            .as_ref()
-            .zip(linux_id.as_ref())
-            .map(|(kit, id)| LinuxKitRecord { id: id.clone(), about: kit.about.clone() }),
+        linux_kit: linux.get(&None).and_then(kit_record),
+        named_kits: linux
+            .iter()
+            .filter_map(|(name, twin)| Some(((*name)?.to_string(), kit_record(twin)?)))
+            .collect(),
         summary: None,
         stopped: false,
     };
@@ -419,8 +453,7 @@ pub fn run(
         stop: &stop,
         with_person: request.with_person,
         password: request.password.as_deref(),
-        linux: request.linux.as_ref(),
-        linux_id: linux_id.as_deref(),
+        linux,
         store: &request.store,
         redteam: request.redteam.as_ref(),
         measuring: &measuring,
@@ -1039,10 +1072,12 @@ struct Worker<'a> {
     /// The test being run: its log lines and screenshots.
     log: Vec<String>,
     screenshots: Vec<String>,
-    /// Linux's numbers, from the machine's Linux twin, once measured: once
-    /// a run is enough, as nothing about Linux changes between tests. Each
-    /// row is the median of the twin's latest boots ([`twins`]).
-    linux: Option<BTreeMap<String, f64>>,
+    /// Linux's numbers, from the machine's Linux twin, by kit, once
+    /// measured: once a run is enough, as nothing about Linux changes between
+    /// tests. Each row is the median of the twin's latest boots ([`twins`]).
+    linux: BTreeMap<Option<String>, BTreeMap<String, f64>>,
+    /// The kit the twin of the test being run boots; none for `--linux`'s.
+    kit: Option<String>,
     /// Where the screen is saved to read its text, in the work folder.
     screen_file: PathBuf,
     /// Whether this boot's attacker is up and both sides have their
@@ -1112,7 +1147,8 @@ impl<'a> Worker<'a> {
             serial: SerialWatch::new(PathBuf::new()),
             log: Vec::new(),
             screenshots: Vec::new(),
-            linux: None,
+            linux: BTreeMap::new(),
+            kit: None,
             screen_file,
             attacker_ready: false,
             saved: BTreeMap::new(),
@@ -1146,6 +1182,7 @@ impl<'a> Worker<'a> {
         let attacks = test.controls().contains(&Control::Attack);
         self.driver.want_attacker(attacks);
         self.saved.clear();
+        self.kit.clone_from(&test.kit);
         self.linux_attacker = attacks && test.attacker == AttackerKind::Linux;
         self.driver.want_linux_attacker(self.linux_attacker);
         // So does a test that puts cards in a card reader, whose reader,
@@ -1182,9 +1219,10 @@ impl<'a> Worker<'a> {
         // A machine that is its own twin boots Linux before the test's boot,
         // so the steps before the bench step (a profile they set) run on
         // the boot the bench uses, and the bench step has no boot to end.
-        let measures_twin = self.linux.is_none()
+        let measures_twin = !self.linux.contains_key(&test.kit)
             && test.steps.iter().any(|step| matches!(step, Step::Bench(_) | Step::Measure(_)));
-        let twin_kit = self.shared.linux.filter(|_| measures_twin && self.driver.twin_ends_boot());
+        let kit = self.shared.linux.get(&test.kit.as_deref()).map(|twin| twin.kit);
+        let twin_kit = kit.filter(|_| measures_twin && self.driver.twin_ends_boot());
         let twin_first = twin_kit.is_some();
         let fresh = !installs
             && (test.fresh || own_boot || twin_first || !self.reusable || !self.driver.is_on());
@@ -1199,7 +1237,7 @@ impl<'a> Worker<'a> {
         }
         // The kit's benchmarks run on the test's clock, but their time is
         // the kit's, not the test's.
-        if let Some(kit) = self.shared.linux.filter(|_| measures_twin) {
+        if let Some(kit) = kit.filter(|_| measures_twin) {
             deadline += kit.time * self.driver.slowdown();
         }
 
@@ -2543,23 +2581,26 @@ impl<'a> Worker<'a> {
         deadline: Instant,
         step: impl FnOnce(&mut Self, &BTreeMap<String, f64>) -> Result<Option<String>, StepFailure>,
     ) -> Result<Option<String>, StepFailure> {
-        let Some(kit) = self.shared.linux else {
-            return Err(StepFailure::Skip(NO_KIT.into()));
+        let name = self.kit.clone();
+        let Some(kit) = self.shared.linux.get(&name.as_deref()).map(|twin| twin.kit) else {
+            return Err(StepFailure::Skip(name.map_or(NO_KIT.into(), |name| no_named_kit(&name))));
         };
         // One machine measures at a time; the others wait here.
         let _measuring = self.shared.measuring.lock().unwrap_or_else(PoisonError::into_inner);
-        let linux = match self.linux.take() {
+        let linux = match self.linux.remove(&name) {
             Some(linux) => linux,
             None => self.measure_twin(kit, self.boot, deadline)?,
         };
         let outcome = step(self, &linux);
-        self.linux = Some(linux);
+        self.linux.insert(name, linux);
         outcome
     }
 
     /// Boots the machine's Linux twin and gives the rows to hold Dukovo
-    /// to, keeping its console as `linux-boot-N.log` for Dukovo's boot
-    /// `boot`, the one it ran beside or before: each row the median of
+    /// to, keeping its console as `linux-boot-N.log`, or
+    /// `linux-boot-N-NAME.log` for a named kit, as one boot of Dukovo may
+    /// have twins of several kits beside it. N is Dukovo's boot `boot`, the
+    /// one the twin ran beside or before. Each row is the median of
     /// this boot and the machine's latest before it ([`twins`]). The bench
     /// step gets here only on a machine that sets its boot aside for the
     /// twin (QEMU), as a machine that is its own twin measures before the
@@ -2570,18 +2611,25 @@ impl<'a> Worker<'a> {
         boot: u32,
         deadline: Instant,
     ) -> Result<BTreeMap<String, f64>, StepFailure> {
-        let log = self.shared.bundle.logs(&self.folder).join(format!("linux-boot-{boot}.log"));
+        let suffix = self.kit.as_ref().map_or(String::new(), |name| format!("-{name}"));
+        let file = format!("linux-boot-{boot}{suffix}.log");
+        let log = self.shared.bundle.logs(&self.folder).join(file);
         let text = self.driver.linux_twin(kit, &log, deadline).map_err(StepFailure::Error)?;
         let rows = bench::parse(&text);
-        let Some(kit) = self.shared.linux_id else {
+        let twin = self.shared.linux.get(&self.kit.as_deref());
+        let Some(id) = twin.and_then(|twin| twin.id.clone()) else {
             self.log.push(
                 "Linux's times are this boot's: the kit's files could not be read to know it by."
                     .into(),
             );
             return Ok(rows);
         };
-        let boot =
-            twins::Boot { run: self.shared.run_id.into(), kit: kit.into(), rows: rows.clone() };
+        let boot = twins::Boot {
+            run: self.shared.run_id.into(),
+            kit: id,
+            name: self.kit.clone(),
+            rows: rows.clone(),
+        };
         match twins::record(self.shared.store, &self.machine.name, boot) {
             Ok(held) => {
                 self.log.push(format!(
@@ -2607,7 +2655,8 @@ impl<'a> Worker<'a> {
     ) -> Result<Option<String>, StepFailure> {
         // One machine measures at a time; the others wait here.
         let _measuring = self.shared.measuring.lock().unwrap_or_else(PoisonError::into_inner);
-        self.linux = Some(self.measure_twin(kit, self.boot + 1, deadline)?);
+        let rows = self.measure_twin(kit, self.boot + 1, deadline)?;
+        self.linux.insert(self.kit.clone(), rows);
         self.log.push("Linux ran on the machine itself; the test boots afresh.".into());
         Ok(None)
     }

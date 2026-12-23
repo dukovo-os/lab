@@ -45,6 +45,7 @@ expect_not = "NO-CARRIER"
 | `cf` | no | A CompactFlash card in an IDE adapter for the test to format, of this size, from `1M` to `128G`: see [CompactFlash tests](#compactflash-tests). |
 | `hardware` | no | A virtual machine's devices the test needs, which its boot gives the machine: `guest-agent` (a QEMU guest agent channel, whose host end a host step reaches as `{guest-agent}`) and `virtio-scsi` (a blank 1 GiB disk on a virtio SCSI adapter). The test boots afresh with them and its boot is not shared. A machine that cannot give them, as a real one, skips the test. |
 | `attacker` | no | Which machine `attack` steps run on: `"image"`, a second Dukovo guest (the default), or `"linux"`, Linux from the run's red-team kit. Without `--redteam` a `"linux"` test is skipped. See [The red-team kit](#the-red-team-kit). |
+| `kit` | no | The kit of the run's `--kit` that the Linux twin of this test boots, such as `"desktop"`, in place of `--linux`'s: lower-case letters, digits and dashes, only in a test with a `bench` or `measure` step. A run without that kit skips those steps. See [Performance tests](#performance-tests). |
 | `only_by_name` | no | `true` runs the test only when a run names its id, on the command line, in a preset or in a schedule. `--all` and a category leave it out, and a preset that names its category does not include it. `list` and the runner page show it as "(only by name)". For a test that takes days. |
 | `stall` | no | How long a `run` step or a wait for console text may be silent before it ends as stalled: a length of time as `time` is written, or `"off"`. Three minutes by default. See [Steps that go silent](#steps-that-go-silent). |
 | `[[step]]` | at least one | The steps, in order. |
@@ -328,12 +329,20 @@ rows = ["posix_fork_wait", "posix_fork_exec_wait"]
   1.00 by default, parity, the bar every row of `ob bench` is held to.
   `limit` goes from 0.1 to 10, for a row with a known gap that is being
   worked on. A row printed more than once keeps its fastest.
-- The twin boots once a run on each machine, the first time a bench step
-  runs there, and its numbers serve every bench step after. Linux's time
+- A test boots the kit of `--linux`, unless its `kit` key names another,
+  as `kit = "desktop"` beside `time`, for the kit given as
+  `--kit desktop=DIR`. The name is lower-case letters, digits and dashes,
+  and `kit` goes only with a test that has a `bench` or `measure` step. A
+  large kit, such as a desktop's, then boots only for the tests that name
+  it.
+- The twin boots once a run on each machine for each kit, the first time a
+  bench step that uses the kit runs there, and its numbers serve every
+  bench step after that uses the same kit. Linux's time
   for a row moves from boot to boot more than Dukovo's does (624 to 664
   ns for the event queue's wait on an OptiPlex 7040, where Dukovo's
   stayed within 2%), so the store keeps each machine's twin boots,
-  `twins/<machine>.json`, and each row is held to the median of the
+  `twins/<machine>.json` (the latest 20 of each kit name, so kits that
+  take turns do not push each other out), and each row is held to the median of the
   machine's latest five boots of the same kit at the same clock, this
   run's among them. A new kit, known by its kernel's and initramfs's
   SHA-256, starts afresh. The test's log names the runs whose boots the
@@ -357,7 +366,8 @@ rows = ["posix_fork_wait", "posix_fork_exec_wait"]
   not slow each other's numbers.
 - A failing step names the rows over their limit and shows the table of
   both systems' times; the Linux boot's console is kept in the bundle as
-  `logs/<machine>/linux-boot-<n>.log`.
+  `logs/<machine>/linux-boot-<n>.log`, or
+  `linux-boot-<n>-<name>.log` for a kit given with `--kit`.
 - Each step's record notes the lab PC's load (`lab_pc_load` in
   results.json, see [Commands](commands.md#results-bundles)). A bench or
   browser step that ends while the lab PC is busy, more than 0.75 of its
@@ -374,7 +384,8 @@ rows = ["posix_fork_wait", "posix_fork_exec_wait"]
   clock but are the kit's time, not the test's. Without `time` nothing is
   added.
 - A run without a kit (no `--linux`) skips tests with bench steps and
-  says why. Machines with no Linux twin (`linux = "none"`) skip them too.
+  says why, and a run without the `--kit` a test names skips it, naming
+  the kit. Machines with no Linux twin (`linux = "none"`) skip them too.
 
 ### Measuring without a bar
 

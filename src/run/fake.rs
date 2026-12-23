@@ -1073,6 +1073,93 @@ fn a_run_given_a_kit_records_it_in_run_json_when_it_starts() {
     assert_eq!(read(&without).linux_kit, None);
 }
 
+#[test]
+fn each_test_is_held_to_its_own_kit_booted_once_a_run() {
+    let pipe = "time = \"1m\"\n[[step]]\nbench = \"bench\"\nrows = [\"pipe\"]\n";
+    let setting = setting_with(&[
+        ("performance/a.toml", &format!("about = \"a\"\n{pipe}")),
+        ("performance/b.toml", &format!("about = \"b\"\nkit = \"desktop\"\n{pipe}")),
+        ("performance/c.toml", &format!("about = \"c\"\n{pipe}")),
+        ("performance/d.toml", &format!("about = \"d\"\nkit = \"desktop\"\n{pipe}")),
+    ]);
+    let kit = |folder: &str, initrd: &str| {
+        setting.dir.write(&format!("{folder}/vmlinuz"), "kernel");
+        setting.dir.write(&format!("{folder}/initrd"), initrd);
+        setting.dir.write(
+            &format!("{folder}/kit.toml"),
+            "kernel = \"vmlinuz\"\ninitrd = \"initrd\"\ncmdline = \"console=ttyS0\"\n\
+             done = \"linux-bench: done\"\n",
+        );
+        crate::bench::Kit::read(&setting.dir.path().join(folder)).unwrap()
+    };
+    let mut real = setting.qemu.clone();
+    real.name = "real".into();
+    for machine in [&setting.qemu, &real] {
+        let desktop = NamedKit { folder: "desk".into(), kit: kit("desk", "desktop") };
+        let request = Request {
+            tests: setting.tests.iter().collect(),
+            machines: vec![machine],
+            image: "dukovo.img".into(),
+            store: setting.dir.path().join("store"),
+            key: Some(setting.dir.path().join("lab_ed25519")),
+            linux: Some(kit("perf", "bench")),
+            kits: [("desktop".to_string(), desktop)].into(),
+            id: Some(crate::bundle::new_run_id(crate::clock::Utc::now())),
+            ..Request::default()
+        };
+        run(&request, &Reporter::silent(), &start_fake).unwrap();
+        let bundle = crate::store::bundle_dir(&request.store, request.id.as_deref().unwrap());
+        let logs: Vec<String> = fs::read_dir(bundle.join("logs").join(&machine.name))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("linux-boot-"))
+            .collect();
+        assert_eq!(logs.len(), 2, "one boot of each kit: {logs:?}");
+        assert!(logs.iter().any(|log| log.ends_with("-desktop.log")), "{logs:?}");
+        let text = fs::read_to_string(
+            setting.dir.path().join(format!("store/twins/{}.json", machine.name)),
+        )
+        .unwrap();
+        let boots: Vec<crate::twins::Boot> = serde_json::from_str(&text).unwrap();
+        let ids: Vec<(Option<&str>, &str)> =
+            boots.iter().map(|boot| (boot.name.as_deref(), boot.kit.as_str())).collect();
+        let perf = crate::twins::kit_id(request.linux.as_ref().unwrap()).unwrap();
+        let desk = crate::twins::kit_id(&request.kits["desktop"].kit).unwrap();
+        assert_eq!(ids, [(None, perf.as_str()), (Some("desktop"), desk.as_str())]);
+        let record: RunRecord =
+            serde_json::from_str(&fs::read_to_string(bundle.join("run.json")).unwrap()).unwrap();
+        assert_eq!(record.linux_kit.unwrap().id, perf);
+        assert_eq!(record.named_kits["desktop"].id, desk);
+        assert_eq!(record.options.unwrap().kits["desktop"], "desk");
+    }
+
+    let request = Request {
+        tests: setting.tests.iter().collect(),
+        machines: vec![&setting.qemu],
+        image: "dukovo.img".into(),
+        store: setting.dir.path().join("store"),
+        key: Some(setting.dir.path().join("lab_ed25519")),
+        linux: Some(kit("perf", "bench")),
+        id: Some(crate::bundle::new_run_id(crate::clock::Utc::now())),
+        ..Request::default()
+    };
+    run(&request, &Reporter::silent(), &start_fake).unwrap();
+    let bundle = crate::store::bundle_dir(&request.store, request.id.as_deref().unwrap());
+    let results: crate::bundle::ResultsFile =
+        serde_json::from_str(&fs::read_to_string(bundle.join("results.json")).unwrap()).unwrap();
+    for result in &results.results {
+        if ["performance/b", "performance/d"].contains(&result.test.as_str()) {
+            assert_eq!(result.result, Outcome::Skip);
+            let why = result.reason.as_deref().unwrap();
+            assert!(why.ends_with(&super::no_named_kit("desktop")), "{why}");
+        } else {
+            assert_eq!(result.result, Outcome::Fail);
+        }
+    }
+    let text = fs::read_to_string(bundle.join("run.json")).unwrap();
+    assert!(!text.contains("named_kits") && !text.contains("\"kits\""), "{text}");
+}
+
 /// A kit folder and a request to run `tests` with it on `machines`.
 fn bench_run(setting: &Setting, machines: Vec<&Machine>) -> (Done, Vec<ResultRecord>) {
     setting.dir.write("kit/vmlinuz", "kernel");

@@ -40,6 +40,7 @@
 //! `/api/page`) and shows no action buttons. The full page's key opens
 //! nothing there, and the share key opens nothing on the full page.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
@@ -105,6 +106,8 @@ struct Page {
     build: Option<String>,
     /// The Linux kit runs from the page hold Dukovo to, when given.
     linux: Option<PathBuf>,
+    /// The further Linux kits runs from the page are given, by name.
+    kits: BTreeMap<String, PathBuf>,
     /// The red-team kit runs from the page attack from, when given.
     redteam: Option<PathBuf>,
     /// The console's fonts, the browser kit and the install stick and DVD
@@ -159,6 +162,11 @@ pub fn serve(arguments: &Arguments) -> Result<u8, Error> {
         }
         None => None,
     };
+    let mut kits = BTreeMap::new();
+    for (name, dir) in &arguments.kits {
+        crate::read_named_kit(name, dir)?;
+        kits.insert(name.clone(), absolute(dir.clone())?);
+    }
     let redteam = match &arguments.redteam {
         Some(dir) => {
             crate::redteam::RedteamKit::read(dir).map_err(Error::Usage)?;
@@ -229,6 +237,7 @@ pub fn serve(arguments: &Arguments) -> Result<u8, Error> {
         image,
         build: arguments.build.clone(),
         linux,
+        kits,
         redteam,
         fonts,
         browsers,
@@ -563,6 +572,9 @@ impl Page {
         if let Some(linux) = &self.linux {
             args.extend(["--linux".into(), linux.display().to_string()]);
         }
+        for (name, dir) in &self.kits {
+            args.extend(["--kit".into(), format!("{name}={}", dir.display())]);
+        }
         if let Some(redteam) = &self.redteam {
             args.extend(["--redteam".into(), redteam.display().to_string()]);
         }
@@ -847,6 +859,7 @@ mod tests {
             image: None,
             build: None,
             linux: None,
+            kits: BTreeMap::new(),
             redteam: None,
             fonts: None,
             browsers: None,
