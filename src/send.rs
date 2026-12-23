@@ -435,6 +435,7 @@ mod tests {
             resumes: None,
             options: None,
             linux_kit: None,
+            named_kits: Default::default(),
         };
         let bundle = Bundle::create(store, record.clone()).unwrap();
         let results = [ResultRecord {

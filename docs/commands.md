@@ -146,7 +146,7 @@ See [Real machines](real-machines.md).
 
 ```
 dukovo-lab run <test or category>... | --all | --preset <name> --image <file>
-               [--machine <a,b>] [--build <text>] [--linux <dir>] [--redteam <dir>]
+               [--machine <a,b>] [--build <text>] [--linux <dir>] [--kit <name=dir>]... [--redteam <dir>]
                [--fonts <dir>] [--browsers <dir>] [--stick <file>] [--dvd <file>] [--ob <file>]
                [--with-person] [--no-rerun] [--notify] [--detach] [--canary]
 dukovo-lab run --resume <run> --image <file> [--build <text>] [--detach]
@@ -207,7 +207,7 @@ and only those: the ones skipped because the run was stopped (before or
 during the test) or that its process died in or never reached. It runs
 them on the machines they were left on (a machine with nothing left is
 not started), with the options the first run had, which its run.json
-records: `--with-person`, the preset and the kits (`--linux`, `--redteam`, `--fonts`,
+records: `--with-person`, the preset and the kits (`--linux`, `--kit`, `--redteam`, `--fonts`,
 `--browsers`, `--stick`, `--dvd`, `--ob`); a kit given now fills in one the
 run had none of. Give no tests, `--all`, `--preset`, `--machine` or
 `--canary` with it. The new run's run.json names the run it resumes (`resumes`), and
@@ -276,6 +276,14 @@ kit records it in run.json when it starts, as `linux_kit`: `id`, the
 SHA-256 of the kit's kernel and then its initramfs, and `about`, the
 table as written or `null`. A run without a kit has no `linux_kit`, and
 neither do runs from before it was recorded.
+
+`--kit NAME=DIR` gives a further Linux kit, a folder like `--linux`'s,
+under a name of its own: the tests whose `kit` key is NAME boot it as
+their Linux twin (see [test files](test-files.md#performance-tests)). It
+may be given more than once, with a different NAME each time, in
+lower-case letters, digits and dashes. run.json records these kits as
+`named_kits`, a map from name to a record like `linux_kit`, left out when
+there are none.
 
 `--redteam` names the folder of a red-team kit: the Linux that the
 attacker of a test with `attacker = "linux"` boots from, in place of a
@@ -561,7 +569,7 @@ and with the runner page closed. See [Schedules](schedules.md).
 ## ui
 
 ```
-dukovo-lab ui [--image <file>] [--build <text>] [--linux <dir>] [--redteam <dir>]
+dukovo-lab ui [--image <file>] [--build <text>] [--linux <dir>] [--kit <name=dir>]... [--redteam <dir>]
               [--fonts <dir>] [--browsers <dir>] [--stick <file>] [--dvd <file>] [--ob <file>]
               [--port <n>] [--share <address>] [--new-share-key] [--no-open]
 ```
@@ -571,7 +579,7 @@ when there is a desktop (not with `--no-open`). It prints the address to
 open, which carries a key made anew each time; without it the page does
 not open. Ctrl+C closes the page; runs started from it carry on. Without
 `--image` the page shows tests and runs but cannot start runs; `ob lab
-ui` gives the image. Runs started from the page get `--linux`,
+ui` gives the image. Runs started from the page get `--linux`, `--kit`,
 `--redteam`, `--fonts`, `--browsers`, `--stick`, `--dvd` and `--ob` when they were given. See [the runner page](runner-page.md).
 
 `--share <address>` also serves the page read only, for a phone, on one

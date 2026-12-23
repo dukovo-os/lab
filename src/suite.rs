@@ -182,6 +182,9 @@ pub struct Test {
     pub stall: Option<Stall>,
     /// Which machine its `attack` steps run on.
     pub attacker: AttackerKind,
+    /// The kit of the run's `--kit` its Linux twin boots, when not
+    /// `--linux`'s.
+    pub kit: Option<String>,
     /// Whether a run includes it only when it names the test by id: `all`
     /// and a category leave it out, as a test that takes days or changes
     /// the lab's setup is not one to run by accident.
@@ -998,6 +1001,7 @@ struct TestFile {
     hardware: Vec<String>,
     stall: Option<String>,
     attacker: Option<String>,
+    kit: Option<String>,
     #[serde(default)]
     only_by_name: bool,
     #[serde(rename = "step", default)]
@@ -1341,6 +1345,16 @@ fn load_file(path: &Path, category: &str) -> Result<Test, Error> {
     {
         return Err(bad("attacker = \"linux\" goes with a test that has an attack step".into()));
     }
+    if let Some(kit) = &file.kit {
+        if !is_plain_name(kit) {
+            return Err(bad(format!(
+                "kit = \"{kit}\": a kit's name is lower-case letters, digits and dashes"
+            )));
+        }
+        if !steps.iter().any(|step| matches!(step, Step::Bench(_) | Step::Measure(_))) {
+            return Err(bad("kit goes with a test that has a bench or measure step".into()));
+        }
+    }
     Ok(Test {
         id: format!("{category}/{name}"),
         category: category.into(),
@@ -1357,6 +1371,7 @@ fn load_file(path: &Path, category: &str) -> Result<Test, Error> {
         hardware,
         stall,
         attacker,
+        kit: file.kit,
         only_by_name: file.only_by_name,
         optional_steps,
     })
@@ -2955,6 +2970,31 @@ expect = "1 received"
         refused("[[step]]\nrun = \"x\"\nsave = \"A B\"\n", "a name is a-z");
         refused("[[step]]\nwait = \"1s\"\nsave = \"x\"\n", "save goes only with");
         refused("[[step]]\nhost = \"x\"\nbackground = true\nsave = \"x\"\n", "save goes only with");
+    }
+
+    #[test]
+    fn a_test_chooses_its_twin_s_kit() {
+        let dir = TempDir::new("suite-kit");
+        let write = |kit: &str, step: &str| {
+            dir.write(
+                "performance/a.toml",
+                &format!("about = \"x\"\ntime = \"1m\"\n{kit}[[step]]\n{step}\n"),
+            );
+        };
+        write("", "measure = \"bench\"");
+        assert_eq!(load(dir.path()).unwrap()[0].kit, None);
+        for step in ["measure = \"bench\"", "bench = \"bench\"\nrows = [\"fork\"]"] {
+            write("kit = \"desktop-2\"\n", step);
+            assert_eq!(load(dir.path()).unwrap()[0].kit.as_deref(), Some("desktop-2"));
+        }
+        for name in ["", "Desktop", "a b", "-a", "a=b"] {
+            write(&format!("kit = \"{name}\"\n"), "measure = \"bench\"");
+            let why = format!("{:?}", load(dir.path()).unwrap_err());
+            assert!(why.contains("lower-case letters"), "{name}: {why}");
+        }
+        write("kit = \"desktop\"\n", "run = \"true\"");
+        let why = format!("{:?}", load(dir.path()).unwrap_err());
+        assert!(why.contains("a bench or measure step"), "{why}");
     }
 
     #[test]
