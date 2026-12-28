@@ -146,7 +146,7 @@ impl Target {
     /// The `ssh` command line for `command`.
     fn command(&self, command: &str) -> Command {
         let mut ssh = Command::new("ssh");
-        ssh.args(self.arguments_before_host());
+        ssh.args(self.arguments_before_host(COMMAND_SILENCE));
         ssh.arg(self.account());
         ssh.args(["--", command]);
         ssh
@@ -160,7 +160,7 @@ impl Target {
     /// not look as if it had.
     pub fn forward_command(&self, local_port: u16, port: u16) -> String {
         let mut words = vec!["ssh".to_string()];
-        words.extend(self.arguments_before_host());
+        words.extend(self.arguments_before_host(FORWARD_SILENCE));
         words.extend([
             "-N".into(),
             "-o".into(),
@@ -177,8 +177,10 @@ impl Target {
     }
 
     /// Everything of the command line before the account: no user or
-    /// system configuration, and every option the lab relies on.
-    fn arguments_before_host(&self) -> Vec<String> {
+    /// system configuration, and every option the lab relies on. `ssh` ends
+    /// once the machine has been silent for `silence`.
+    fn arguments_before_host(&self, silence: Duration) -> Vec<String> {
+        let asked = silence.as_secs() / ALIVE_INTERVAL.as_secs();
         let mut words = vec!["-F".to_string(), "/dev/null".into()];
         for option in [
             "BatchMode=yes".to_string(),
@@ -190,8 +192,8 @@ impl Target {
             // that boot's alone, so the first key seen is the machine's.
             "StrictHostKeyChecking=accept-new".into(),
             "ConnectTimeout=10".into(),
-            "ServerAliveInterval=5".into(),
-            "ServerAliveCountMax=3".into(),
+            format!("ServerAliveInterval={}", ALIVE_INTERVAL.as_secs()),
+            format!("ServerAliveCountMax={asked}"),
             "LogLevel=ERROR".into(),
         ] {
             words.extend(["-o".to_string(), option]);
@@ -200,6 +202,19 @@ impl Target {
         words
     }
 }
+
+/// How often `ssh` asks a silent machine whether it is there.
+const ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a machine may be silent while a command runs on it: past this
+/// it hangs or is gone.
+const COMMAND_SILENCE: Duration = Duration::from_secs(15);
+
+/// How long a machine may be silent while a forward to it is up. A page
+/// open through the forward may have the machine sleep for a minute, and
+/// waits for the answer, which comes over the same connection. A machine
+/// that restarts ends the connection itself.
+const FORWARD_SILENCE: Duration = Duration::from_secs(150);
 
 /// The lab account's password's file name in the configuration folder.
 /// `ob image --lab` gives the account this password; `root` steps give it
@@ -324,6 +339,12 @@ mod tests {
         assert!(command.contains("'IdentityFile=/keys/it'\\''s'"), "{command}");
         assert!(command.contains("'UserKnownHostsFile=/work/known_hosts-1'"), "{command}");
         assert!(command.contains("'ExitOnForwardFailure=yes'"), "{command}");
+        assert!(
+            command.contains("'ServerAliveInterval=5' '-o' 'ServerAliveCountMax=30'"),
+            "{command}"
+        );
+        let alone = target.arguments_before_host(COMMAND_SILENCE);
+        assert!(alone.contains(&"ServerAliveCountMax=3".into()), "{alone:?}");
         assert!(command.ends_with("'-N' '-o' 'ExitOnForwardFailure=yes' '-L' '127.0.0.1:41000:127.0.0.1:9090' 'lab@10.77.0.2'"), "{command}");
     }
 
