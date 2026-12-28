@@ -104,11 +104,15 @@ pub const COLLECT_CRASHES: &str = "sh -c 'for f in /system/state/reports/crashes
 /// hangs cannot hold the run.
 const CRASHES_TIME: Duration = Duration::from_secs(30);
 
-/// The command, given the lab PC's time in UTC, that sets a real machine's
-/// clock after a fresh boot ([`crate::driver::Driver::sets_clock`]). The
-/// lab network reaches no time server, so the machine's clock is whatever
-/// its real-time clock kept from the last test.
-pub const SET_CLOCK: &str = "timedatectl set-time";
+/// The command that sets a real machine's clock to `time`, the lab PC's,
+/// after a fresh boot ([`crate::driver::Driver::sets_clock`]). The lab
+/// network reaches no time server, so the machine's clock is whatever its
+/// real-time clock kept from the last test. Its time service is stopped
+/// meanwhile, as `timedatectl` sets no clock that the service keeps.
+pub fn set_clock_command(time: crate::clock::Utc) -> String {
+    let time = time.timedatectl();
+    format!("sh -c 'service timed stop && timedatectl set-time \"{time}\" && service timed start'")
+}
 
 /// The longest the health check's command may take: it reads two numbers.
 const HEALTH_TIME: Duration = Duration::from_secs(30);
@@ -1583,7 +1587,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Sets a real machine's clock to the lab PC's, as root, after a fresh
-    /// boot (see [`SET_CLOCK`]), on the same terms as [`Worker::grow_root`].
+    /// boot (see [`set_clock_command`]), on the same terms as [`Worker::grow_root`].
     /// A clock that cannot be set is an error: the tests after it would
     /// fail on certificates and signatures for the lab's sake.
     fn set_clock(&mut self, deadline: Instant) -> Result<(), StepFailure> {
@@ -1594,7 +1598,7 @@ impl<'a> Worker<'a> {
         {
             return Ok(());
         }
-        let command = format!("{SET_CLOCK} '{}'", crate::clock::Utc::now().timedatectl());
+        let command = set_clock_command(crate::clock::Utc::now());
         let (output, shown) = self.execute(&command, true, None, deadline)?;
         self.driver.note(&format!("set clock: {shown}"));
         match output.status {

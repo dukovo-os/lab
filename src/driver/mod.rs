@@ -77,7 +77,7 @@ pub trait Driver: Send {
     }
 
     /// Whether the runner sets the clock of a fresh boot to the lab PC's
-    /// before the test starts ([`crate::run::SET_CLOCK`]): a real machine
+    /// before the test starts ([`crate::run::set_clock_command`]): a real machine
     /// keeps its real-time clock from one run to the next, and a test that
     /// set it years ahead and failed before putting it back leaves the
     /// next tests a clock past every signature's expiry. A QEMU machine's
