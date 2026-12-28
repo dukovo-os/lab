@@ -75,6 +75,9 @@ struct FakeMachine {
 /// What Dukovo's `elevate -S` asks for the lab account's password with.
 const ELEVATE_PROMPT: &str = "[elevate] password for lab: ";
 
+/// The command that sets the clock, up to the time.
+const SETS_CLOCK: &str = "elevate -S sh -c 'service timed stop && timedatectl set-time \"";
+
 /// The crash report the machine named `crashed` holds, as the crash copy
 /// prints it.
 const CRASH_REPORT: &str = "== /system/state/reports/crashes/web-1.txt\nweb ended on SIGSEGV\n";
@@ -381,7 +384,7 @@ impl Driver for FakeMachine {
                 _ => (Some(1), "elevate: a password is needed\n".into()),
             },
             // The clock set to the lab PC's, as root.
-            cmd if cmd.starts_with("elevate -S timedatectl set-time '") => match input {
+            cmd if cmd.starts_with(SETS_CLOCK) => match input {
                 Some("sesame\n") => (Some(0), String::new()),
                 _ => (Some(1), "elevate: a password is needed\n".into()),
             },
@@ -2500,8 +2503,9 @@ fn a_real_machine_s_clock_is_set_to_the_lab_pc_s_after_a_fresh_boot() {
     assert_eq!(lines.len(), 3, "{log}");
     assert_eq!(lines[0], "ran true");
     // The lab PC's time, to the minute: the run takes less than one.
-    let set = lines[1].strip_prefix("ran elevate -S timedatectl set-time '").unwrap();
+    let set = lines[1].strip_prefix("ran ").and_then(|ran| ran.strip_prefix(SETS_CLOCK)).unwrap();
     assert_eq!(set[..16], before[..16], "{log}");
+    assert!(set.ends_with("\" && service timed start'"), "{log}");
     assert_eq!(lines[2], "ran uname");
     let qemu = fs::read_to_string(done.bundle.join("logs/qemu/driver.log")).unwrap();
     assert!(!qemu.contains("timedatectl"), "{qemu}");

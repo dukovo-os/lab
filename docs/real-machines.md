@@ -238,7 +238,8 @@ ahead and fails before putting it back would leave every test after it
 a clock past the expiry of the update server's signatures and of the
 lab's certificates. So after each fresh boot, right after the root
 grows, the runner sets the machine's clock to the lab PC's, as root, with
-`timedatectl set-time`; a clock that cannot be set fails the boot. QEMU
+`timedatectl set-time`, and stops the time service (`service timed stop`)
+while it does; a clock that cannot be set fails the boot. QEMU
 machines start each boot from the lab PC's clock, and are left alone.
 
 ## Browsers open the machine by `localhost`
