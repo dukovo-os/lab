@@ -720,7 +720,7 @@ fn run_machine(
         results.push(result);
     }
     if let Some(worker) = &mut worker {
-        worker.driver.shut_off();
+        worker.end();
     }
     results
 }
@@ -862,7 +862,7 @@ fn rerun_on(
         report_rerun(shared, first, test, &rerun);
         reruns.push((index, rerun));
     }
-    worker.driver.shut_off();
+    worker.end();
     reruns
 }
 
@@ -1015,7 +1015,7 @@ fn run_pool_machine(
     if let Some(why) = worker.benched.clone() {
         queue.leave(machine, why, shared);
     }
-    worker.driver.shut_off();
+    worker.end();
     results
 }
 
@@ -1161,6 +1161,17 @@ impl<'a> Worker<'a> {
             host_root: None,
             unhealthy: 0,
             benched: None,
+        }
+    }
+
+    /// Ends the run on the machine: it is turned off, save a canary whose
+    /// disk was written, which goes on running its release and reports to
+    /// the update server.
+    fn end(&mut self) {
+        if self.machine.role == Role::Canary && self.boot > 0 {
+            self.driver.leave_on();
+        } else {
+            self.driver.shut_off();
         }
     }
 

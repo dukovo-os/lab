@@ -1860,6 +1860,10 @@ impl Driver for Qemu {
             self.wait_for_exit(Instant::now() + QUIT_TIME, true);
         }
     }
+
+    fn leave_on(&mut self) {
+        self.shut_off();
+    }
 }
 
 impl Drop for Qemu {

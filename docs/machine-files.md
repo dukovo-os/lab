@@ -103,6 +103,12 @@ growth, no clock set and no health check. Schedules, `grid`, `fleet` and
 name is refused. A canary needs the same keys as a test machine of its
 driver.
 
+A canary stays on when its run ends, also when the test failed: only one
+whose disk could not be written is turned off, as every other machine is.
+Leave it on after that, as the update server holds the waves back for a
+canary that is silent. Set its firmware to start when power comes back,
+and its smart plug, if it has one, to come back on after a power cut.
+
 ```toml
 about = "A small desktop PC, a canary on the beta channel"
 driver = "plug"

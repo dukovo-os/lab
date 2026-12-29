@@ -68,7 +68,8 @@ struct FakeMachine {
     /// `checked-once` has a full root on its first boot only, and
     /// `checked-bad` has a clock 41 seconds ahead of the lab PC's. The
     /// machines named `twin-slow` and `real-twin-slow` have a Linux twin
-    /// that takes 5 minutes, and fail it when its deadline is nearer.
+    /// that takes 5 minutes, and fail it when its deadline is nearer. The
+    /// disk of the machine named `unwritten` cannot be written.
     name: String,
 }
 
@@ -170,6 +171,9 @@ impl FakeMachine {
 
 impl Driver for FakeMachine {
     fn boot_fresh(&mut self) -> Result<(), String> {
+        if self.name == "unwritten" {
+            return Err("the writer did not answer".into());
+        }
         self.new_serial();
         self.screen = vec!["Dukovo 0.13.0 (tty1)".into(), "Name:".into()];
         self.say("\u{1b}[1mRadix 0.13.0\u{1b}[0m\r");
@@ -677,7 +681,12 @@ impl Driver for FakeMachine {
     }
 
     fn shut_off(&mut self) {
+        self.note("shut off");
         self.on = false;
+    }
+
+    fn leave_on(&mut self) {
+        self.note("left on");
     }
 }
 
@@ -2478,13 +2487,31 @@ fn a_canary_s_fresh_boot_waits_on_its_serial_steps_alone_and_runs_nothing_on_it(
     // canary's fresh boot does neither of, nor waits for SSH.
     let mut canary = setting.qemu.clone();
     canary.name = "grows".into();
-    canary.role = crate::machines::Role::Canary;
+    canary.role = Role::Canary;
     let (done, results) = run_with_password(&setting, vec![&canary]);
     assert_eq!(done.summary, Summary { passed: 1, failed: 0, skipped: 0, errors: 0 });
     assert_eq!(results.len(), 1);
-    // The fake keeps a driver log only once a command runs on it.
-    let log = fs::read_to_string(done.bundle.join("logs/grows/driver.log")).unwrap_or_default();
+    let log = fs::read_to_string(done.bundle.join("logs/grows/driver.log")).unwrap();
     assert!(!log.lines().any(|line| line.starts_with("ran ")), "{log}");
+}
+
+#[test]
+fn a_canary_that_was_written_is_left_on_as_its_run_ends_and_any_other_machine_is_shut_off() {
+    let setting = setting_with(&[(
+        "boot/canary-start.toml",
+        "about = \"canary\"\ntime = \"1m\"\nfresh = true\n[[step]]\nserial = \"Boot complete.\"\n",
+    )]);
+    let end = |name: &str, role| {
+        let mut machine = setting.qemu.clone();
+        machine.name = name.into();
+        machine.role = role;
+        let (done, _) = run_with_password(&setting, vec![&machine]);
+        let log = done.bundle.join("logs").join(name).join("driver.log");
+        fs::read_to_string(log).unwrap().lines().last().unwrap().to_string()
+    };
+    assert_eq!(end("bird", Role::Canary), "left on");
+    assert_eq!(end("bird", Role::Test), "shut off");
+    assert_eq!(end("unwritten", Role::Canary), "shut off");
 }
 
 #[test]

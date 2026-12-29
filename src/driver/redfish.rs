@@ -873,6 +873,12 @@ impl Driver for RedfishDriver {
         }
         self.write_events();
     }
+
+    fn leave_on(&mut self) {
+        self.screen.close();
+        self.netboot.finish();
+        self.write_events();
+    }
 }
 
 #[cfg(test)]
