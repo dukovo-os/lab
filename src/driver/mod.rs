@@ -368,8 +368,14 @@ pub trait Driver: Send {
     fn emulated(&self) -> bool;
 
     /// Turns the machine off at once and lets go of what it holds. The
-    /// runner calls it when the run ends, also on failure.
+    /// runner calls it when the run ends, also on failure, save on a canary
+    /// that started.
     fn shut_off(&mut self);
+
+    /// Lets go of what it holds and leaves the machine running: a canary's
+    /// run ends so once it started. A virtual machine ends with its run
+    /// all the same.
+    fn leave_on(&mut self);
 }
 
 /// What a driver is given to work with.

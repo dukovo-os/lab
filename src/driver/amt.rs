@@ -799,11 +799,15 @@ impl Driver for AmtDriver {
     }
 
     fn shut_off(&mut self) {
-        self.screen.close();
-        self.netboot.finish();
+        self.leave_on();
         if let Err(err) = self.hard_off() {
             self.note(&format!("shut off: {err}"));
         }
+    }
+
+    fn leave_on(&mut self) {
+        self.screen.close();
+        self.netboot.finish();
     }
 }
 

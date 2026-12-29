@@ -888,11 +888,15 @@ impl Driver for PlugDriver {
     }
 
     fn shut_off(&mut self) {
-        self.hid = None;
-        self.netboot.finish();
+        self.leave_on();
         if let Err(err) = self.cut() {
             self.note(&format!("shut off: {err}"));
         }
+    }
+
+    fn leave_on(&mut self) {
+        self.hid = None;
+        self.netboot.finish();
     }
 }
 
@@ -1137,6 +1141,16 @@ mod tests {
         let before = sets(&bench.fake).len();
         bench.driver.power(PowerAction::Cut, soon()).unwrap();
         assert_eq!(sets(&bench.fake).len(), before);
+    }
+
+    #[test]
+    fn a_machine_left_on_keeps_its_power_and_one_shut_off_loses_it() {
+        let mut bench = bench("plug-end", false);
+        bench.driver.power(PowerAction::On, soon()).unwrap();
+        bench.driver.leave_on();
+        assert_eq!(sets(&bench.fake), ["Set on=true"]);
+        bench.driver.shut_off();
+        assert_eq!(sets(&bench.fake), ["Set on=true", "Set on=false"]);
     }
 
     #[test]
